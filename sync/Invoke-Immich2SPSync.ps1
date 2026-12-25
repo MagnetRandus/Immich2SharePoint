@@ -14,6 +14,10 @@ database with SharePoint's lists and touch only what is new or changed.
 .PARAMETER Limit
 Handle at most this many assets. Use it for a trial.
 
+.PARAMETER Part
+With -Parts, handle only this share of the assets. Start one run per part to
+upload several files at once: -Part 1 -Parts 4 to -Part 4 -Parts 4.
+
 .PARAMETER Audit
 Download archived files and compare them with Immich's originals. Read-only.
 #>
@@ -23,6 +27,8 @@ param(
     [string]$SettingsPath = (Join-Path $PSScriptRoot 'settings.local.json'),
     [string[]]$Owner,
     [ValidateRange(1, [int]::MaxValue)][int]$Limit = [int]::MaxValue,
+    [ValidateRange(1, 16)][int]$Part = 1,
+    [ValidateRange(1, 16)][int]$Parts = 1,
     [switch]$Apply,
     [switch]$Audit,
     [int]$StopAfterFailures = 10
@@ -30,6 +36,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 if ($Apply -and $Audit) { throw 'Use either -Apply or -Audit, not both.' }
+if ($Part -gt $Parts) { throw '-Part cannot be higher than -Parts.' }
 if (-not (Get-Command Get-PnPListItem -ErrorAction Ignore)) { Import-Module PnP.PowerShell -RequiredVersion 3.4.1 }
 . (Join-Path $PSScriptRoot 'Sync.ps1')
 
@@ -80,7 +87,7 @@ try {
     foreach ($entry in $owners) { $libraries[$entry.name] = $entry }
     $known = @($settings.owners.name)
     $unlisted = @($all | Where-Object { $known -cnotcontains $_.owner })
-    $selected = @($all | Where-Object { $libraries.ContainsKey($_.owner) })
+    $selected = @($all | Where-Object { $libraries.ContainsKey($_.owner) -and ($Parts -eq 1 -or (Test-InPart $_.id $Part $Parts)) })
     # A shared archive is no place for what someone put behind a PIN.
     $locked = @($selected | Where-Object visibility -CEQ 'locked')
     $plans = @($selected | Where-Object visibility -CNE 'locked' | ForEach-Object { Get-AssetPlan $_ $libraries[$_.owner].library $index })

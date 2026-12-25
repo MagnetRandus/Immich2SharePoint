@@ -36,6 +36,21 @@ function Invoke-WithRetry([scriptblock]$Action, [int]$Attempts = 5) {
     }
 }
 
+function Set-ListItemColumns([string]$List, [int]$ItemId, [Collections.IDictionary]$Values, [object]$Connection) {
+    # SystemUpdate adds no version, so it uses no extra storage. SharePoint may
+    # still be processing a new file and then refuses the change for a moment.
+    for ($attempt = 1; ; $attempt++) {
+        try {
+            $null = Set-PnPListItem -List $List -Identity $ItemId -Values $Values -UpdateType SystemUpdate -Connection $Connection -ErrorAction Stop
+            return
+        }
+        catch {
+            if ($attempt -ge 6 -or $_.Exception.Message -notmatch 'version conflict|save conflict') { throw }
+            Start-Sleep -Seconds ($script:RetryDelaySeconds * $attempt)
+        }
+    }
+}
+
 function Invoke-Graph {
     param([object]$Connection, [string]$Operation, [string]$Method, [string]$Path, [object]$Body, [switch]$AllowNotFound)
     $request = @{ Method = $Method; Uri = "$script:Graph/$Path"; ErrorAction = 'Stop' }
@@ -87,6 +102,12 @@ function Send-FileInChunks([string]$UploadUrl, [string]$File) {
         }
     }
     finally { $stream.Dispose() }
+}
+
+function Test-InPart([string]$AssetId, [int]$Part, [int]$Parts) {
+    # A fixed share by ID, so parallel runs never handle the same asset.
+    $hash = [Security.Cryptography.SHA256]::HashData([Text.Encoding]::ASCII.GetBytes($AssetId))
+    ([BitConverter]::ToUInt32($hash, 0) % $Parts) -eq ($Part - 1)
 }
 
 # --- What is already archived ---------------------------------------------
@@ -298,8 +319,15 @@ function Get-FolderId([object]$Destination, [string]$Folder, [object]$Connection
         if (-not $Destination.Folders.ContainsKey($path)) {
             $item = Invoke-Graph $Connection 'find a folder' GET "$drive/root:/$path" -AllowNotFound
             if (-not $item) {
-                $item = Invoke-Graph $Connection 'create a folder' POST "$drive/items/$parent/children" `
-                    @{ name = $part; folder = @{}; '@microsoft.graph.conflictBehavior' = 'fail' }
+                try {
+                    $item = Invoke-Graph $Connection 'create a folder' POST "$drive/items/$parent/children" `
+                        @{ name = $part; folder = @{}; '@microsoft.graph.conflictBehavior' = 'fail' }
+                }
+                catch {
+                    # Another part of a parallel run may have just created it.
+                    $item = Invoke-Graph $Connection 'find a folder' GET "$drive/root:/$path" -AllowNotFound
+                    if (-not $item) { throw }
+                }
             }
             $Destination.Folders[$path] = $item.id
         }
@@ -379,11 +407,11 @@ function Sync-Asset {
     }
     if ($document.ItemId -lt 1 -or -not $document.UniqueId) { throw 'SharePoint did not identify the archived file.' }
 
-    # 2. The columns beside the file. SystemUpdate adds no version, so it uses no extra storage.
-    $null = Set-PnPListItem -List $Plan.Library -Identity $document.ItemId -Connection $Connection -UpdateType SystemUpdate -ErrorAction Stop -Values @{
+    # 2. The columns beside the file.
+    Set-ListItemColumns $Plan.Library $document.ItemId @{
         ImmichAssetId = $asset.id; OriginalSha256 = $Facts.sha256; DateTaken = $utc.ToString('o')
         PhotoYear = $date.Clock.Year; PhotoMonth = $date.Clock.Month
-    }
+    } $Connection
     $stored = (Get-PnPListItem -List $Plan.Library -Id $document.ItemId -Connection $Connection -ErrorAction Stop).FieldValues
     if ([string]$stored['ImmichAssetId'] -cne $asset.id -or [string]$stored['OriginalSha256'] -cne $Facts.sha256 -or
         [int]$stored['PhotoYear'] -ne $date.Clock.Year -or [int]$stored['PhotoMonth'] -ne $date.Clock.Month) {
@@ -397,7 +425,7 @@ function Sync-Asset {
     $values.ArchiveStatus = 'pending'
     if ($Plan.Metadata) {
         $itemId = $Plan.Metadata.ItemId
-        $null = Set-PnPListItem -List $list -Identity $itemId -Values $values -UpdateType SystemUpdate -Connection $Connection -ErrorAction Stop
+        Set-ListItemColumns $list $itemId $values $Connection
     }
     else {
         $null = Add-PnPListItem -List $list -Values $values -Connection $Connection -ErrorAction Stop
@@ -409,7 +437,7 @@ function Sync-Asset {
     }
     $item = Get-PnPListItem -List $list -Id $itemId -Connection $Connection -ErrorAction Stop
     Assert-StoredMetadata $item $values $content.Payloads $utc
-    $null = Set-PnPListItem -List $list -Identity $itemId -UpdateType SystemUpdate -Connection $Connection -ErrorAction Stop -Values @{
+    Set-ListItemColumns $list $itemId @{
         ArchiveStatus = 'verified'; ExtractorVersion = $asset.fingerprint; LastVerifiedAt = [datetime]::UtcNow.ToString('o')
-    }
+    } $Connection
 }

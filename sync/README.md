@@ -43,7 +43,17 @@ do and how much it would upload.
 ```
 
 `$connection` is a PnP connection made with `Connect-PnPOnline -ReturnConnection`.
-Do not start a second run while one is still going.
+
+A first run of a large library is slow, because every file is uploaded, checked
+and described. To handle several files at once, start one run per part, each in
+its own terminal with its own connection:
+
+```powershell
+./sync/Invoke-Immich2SPSync.ps1 -Connection $connection -Apply -Part 1 -Parts 4   # and 2, 3, 4
+```
+
+Every part must use the same `-Parts`. Apart from that, do not start a run while
+another is still going.
 
 ## Limits
 

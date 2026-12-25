@@ -15,7 +15,7 @@ function Assert-Equal($Expected, $Actual, [string]$Message) {
 function Assert-True($Value, [string]$Message) { Assert-Equal $true ([bool]$Value) $Message }
 
 # --- Fake SharePoint -----------------------------------------------------
-$global:Sp = @{ Lists = @{}; Folders = @{}; Sessions = @{}; NextId = 1; Uploads = 0; Downloads = 0; Writes = 0; Chunks = @(); FailChunk = 0; Fail = $null }
+$global:Sp = @{ Lists = @{}; Folders = @{}; Sessions = @{}; NextId = 1; Uploads = 0; Downloads = 0; Writes = 0; Chunks = @(); FailChunk = 0; Fail = $null; Busy = 0 }
 function global:Reset-Counters { $Sp.Uploads = 0; $Sp.Downloads = 0; $Sp.Writes = 0; $Sp.Chunks = @() }
 foreach ($name in 'Lib A', 'Lib B', 'Photo Metadata List') { $Sp.Lists[$name] = [Collections.Generic.List[object]]::new() }
 function global:Copy-Fields($Fields) { $copy = [Collections.Generic.Dictionary[string, object]]::new(); foreach ($k in $Fields.Keys) { $copy[$k] = $Fields[$k] }; $copy }
@@ -40,6 +40,7 @@ function global:Set-PnPListItem {
     [CmdletBinding()]param($List, $Identity, $Values, $UpdateType, $Connection)
     if ($UpdateType -ne 'SystemUpdate') { throw 'Update would add a version.' }
     $Sp.Writes++
+    if ($Sp.Busy -gt 0) { $Sp.Busy--; throw 'Version conflict.' }
     if (($Sp.Fail -ceq 'confirm' -and $Values['ArchiveStatus'] -ceq 'verified') -or ($Sp.Fail -ceq 'stamp' -and $Values.Contains('PhotoYear'))) { $Sp.Fail = $null; throw 'synthetic interruption' }
     Set-Fields ($Sp.Lists[$List] | Where-Object { $_.Fields['ID'] -eq $Identity }) $Values
 }
@@ -258,9 +259,22 @@ try {
     $output = Invoke-Sync @{ Audit = $true }
     Assert-True ($output -match 'THREW: 1 assets failed') "Audit finds a damaged file: $output"
 
-    # Dropped connection part-way through a large upload.
     . (Join-Path $repository 'sync/Sync.ps1')
+    # Each asset belongs to exactly one part.
+    $global:Immich.Keys | ForEach-Object { $id = $_; Assert-Equal 1 @(1..4 | Where-Object { Test-InPart $id $_ 4 }).Count 'Parts do not overlap or miss an asset' }
+    $first = Add-Asset 11 Ann 'part-a.jpg'; $second = Add-Asset 12 Ann 'part-b.jpg'
+    $null = Invoke-Sync @{ Apply = $true; Part = 1; Parts = 2 }
+    $uploaded = $Sp.Uploads
+    $null = Invoke-Sync @{ Apply = $true; Part = 2; Parts = 2 }
+    Assert-Equal 2 ($uploaded + $Sp.Uploads) 'The parts together upload everything once'
+
+    # SharePoint is briefly busy with a new file.
     $script:RetryDelaySeconds = 0
+    $Sp.Busy = 2
+    Set-ListItemColumns 'Lib A' (Find-File 'Lib A' { $_.Fields.ImmichAssetId -ceq $first }).Fields.ID @{ PhotoYear = 2031 } $null
+    Assert-Equal 2031 (Find-File 'Lib A' { $_.Fields.ImmichAssetId -ceq $first }).Fields.PhotoYear 'A version conflict is tried again'
+
+    # Dropped connection part-way through a large upload.
     $Sp.Sessions['https://upload.invalid/x'] = @{ Library = 'Lib A'; Path = 'x'; Data = [IO.MemoryStream]::new() }
     $Sp.FailChunk = 2
     $null = Send-FileInChunks 'https://upload.invalid/x' $global:Immich[$video].path
