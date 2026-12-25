@@ -24,7 +24,7 @@ from pathlib import Path
 
 # Changing this refreshes the stored metadata of every asset on the next run.
 # It never causes an original to be uploaded again.
-FINGERPRINT_VERSION = "1"
+FINGERPRINT_VERSION = "2"
 
 # Compressed ExifTool output above this size is extracted again without the
 # timed tags embedded in video streams, which can run to several megabytes.
@@ -38,6 +38,7 @@ SELECT jsonb_build_object(
   'owner', u.name,
   'type', a.type,
   'visibility', a.visibility,
+  'month', to_char(a."localDateTime" AT TIME ZONE 'UTC', 'YYYY-MM'),
   'fileName', a."originalFileName",
   'path', a."originalPath",
   'sha1', encode(a.checksum, 'base64'),

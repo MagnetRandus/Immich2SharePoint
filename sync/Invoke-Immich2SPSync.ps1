@@ -116,6 +116,11 @@ try {
     }
     $queue = @($queue | Select-Object -First $Limit)
 
+    foreach ($library in @($owners.library | Sort-Object -Unique)) {
+        $names = @((Get-PnPField -List $library -Connection $Connection -ErrorAction Stop).InternalName)
+        if ($script:FilterColumns.Name | Where-Object { $names -cnotcontains $_ }) { throw "'$library' has no filter columns yet. Run Add-PhotoFilters.ps1 first." }
+    }
+
     # 3. Work through it in small groups, so an interruption loses little.
     $report = Join-Path $root "$(Split-Path $work -Leaf).log"
     $done = 0

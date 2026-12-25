@@ -30,6 +30,25 @@ fill it in. `name` must match the person's name in Immich exactly. `sshTarget` i
 a host alias from your SSH configuration, or user and host. No Immich API keys
 are needed: the details come from Immich's database over the same SSH connection.
 
+Then add the filter columns and thumbnail views to the libraries. Without
+`-Apply` it only reports what is missing:
+
+```powershell
+./sync/Add-PhotoFilters.ps1 -Connection $connection -Apply
+```
+
+## Browsing
+
+Each library opens as thumbnails, newest first, with views for each year, for
+favorites and for videos. Use the filter pane to narrow a view down by person,
+album, city or country.
+
+SharePoint refuses a view that has to go through more than 5,000 files. A
+library with more than 4,000 therefore has no **All photos** view, and a busy
+year is split into months. To find one person or album across all years of such
+a library, use SharePoint's search box. Run `Add-PhotoFilters.ps1` again each
+January to add the new year.
+
 ## Running
 
 Without `-Apply`, a run writes nothing to SharePoint. It reports what it would

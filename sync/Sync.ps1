@@ -3,6 +3,7 @@
 
 . (Join-Path $PSScriptRoot 'Codec.ps1')
 . (Join-Path $PSScriptRoot 'Helpers.ps1')
+. (Join-Path $PSScriptRoot 'Filters.ps1')
 
 $script:Graph = 'https://graph.microsoft.com/v1.0'
 # Graph accepts less than 60 MiB per request, in multiples of 320 KiB.
@@ -408,13 +409,16 @@ function Sync-Asset {
     if ($document.ItemId -lt 1 -or -not $document.UniqueId) { throw 'SharePoint did not identify the archived file.' }
 
     # 2. The columns beside the file.
-    Set-ListItemColumns $Plan.Library $document.ItemId @{
+    $columns = Get-FilterValues $asset ($Facts.exifRow | ConvertFrom-Json)
+    $columns += @{
         ImmichAssetId = $asset.id; OriginalSha256 = $Facts.sha256; DateTaken = $utc.ToString('o')
         PhotoYear = $date.Clock.Year; PhotoMonth = $date.Clock.Month
-    } $Connection
+    }
+    Set-ListItemColumns $Plan.Library $document.ItemId $columns $Connection
     $stored = (Get-PnPListItem -List $Plan.Library -Id $document.ItemId -Connection $Connection -ErrorAction Stop).FieldValues
     if ([string]$stored['ImmichAssetId'] -cne $asset.id -or [string]$stored['OriginalSha256'] -cne $Facts.sha256 -or
-        [int]$stored['PhotoYear'] -ne $date.Clock.Year -or [int]$stored['PhotoMonth'] -ne $date.Clock.Month) {
+        [int]$stored['PhotoYear'] -ne $date.Clock.Year -or [int]$stored['PhotoMonth'] -ne $date.Clock.Month -or
+        [string]$stored['PhotoKind'] -cne $columns.PhotoKind -or (@($stored['PhotoPeople'] | Where-Object { $_ } | Sort-Object) -join '|') -cne (@($columns.PhotoPeople) -join '|')) {
         throw 'The columns beside the file were not stored correctly.'
     }
     Assert-StoredDate $stored['DateTaken'] $utc

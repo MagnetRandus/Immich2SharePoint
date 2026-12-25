@@ -15,11 +15,17 @@ function Assert-Equal($Expected, $Actual, [string]$Message) {
 function Assert-True($Value, [string]$Message) { Assert-Equal $true ([bool]$Value) $Message }
 
 # --- Fake SharePoint -----------------------------------------------------
-$global:Sp = @{ Lists = @{}; Folders = @{}; Sessions = @{}; NextId = 1; Uploads = 0; Downloads = 0; Writes = 0; Chunks = @(); FailChunk = 0; Fail = $null; Busy = 0 }
+$global:Sp = @{ Lists = @{}; Folders = @{}; Sessions = @{}; NextId = 1; Uploads = 0; Downloads = 0; Writes = 0; Chunks = @(); FailChunk = 0; Fail = $null; Busy = 0; Columns = @{}; Views = @{} }
 function global:Reset-Counters { $Sp.Uploads = 0; $Sp.Downloads = 0; $Sp.Writes = 0; $Sp.Chunks = @() }
 foreach ($name in 'Lib A', 'Lib B', 'Photo Metadata List') { $Sp.Lists[$name] = [Collections.Generic.List[object]]::new() }
 function global:Copy-Fields($Fields) { $copy = [Collections.Generic.Dictionary[string, object]]::new(); foreach ($k in $Fields.Keys) { $copy[$k] = $Fields[$k] }; $copy }
 function global:Get-PnPAccessToken { 'synthetic-token' }
+foreach ($name in 'Lib A', 'Lib B') { $Sp.Columns[$name] = @{ ImmichAssetId = 'Text' }; $Sp.Views[$name] = [ordered]@{} }
+function global:Get-PnPField { [CmdletBinding()]param($List, $Connection) $Sp.Columns[$List].GetEnumerator() | ForEach-Object { [pscustomobject]@{ InternalName = $_.Key; TypeAsString = $_.Value } } }
+function global:Add-PnPFieldFromXml { [CmdletBinding()]param($List, $FieldXml, $Connection) $field = ([xml]$FieldXml).Field; $Sp.Columns[$List][$field.Name] = $field.Type; $Sp.Writes++ }
+function global:Get-PnPView { [CmdletBinding()]param($List, $Connection) $Sp.Views[$List].Keys | ForEach-Object { [pscustomobject]@{ Title = $_ } } }
+function global:Add-PnPView { [CmdletBinding()]param($List, $Title, $Fields, $Query, $RowLimit, [switch]$Paged, $Connection) if ($Sp.Views[$List].Contains($Title)) { throw 'view exists' }; $null = [xml]"<Query>$Query</Query>"; $Sp.Views[$List][$Title] = @{}; $Sp.Writes++ }
+function global:Set-PnPView { [CmdletBinding()]param($List, $Identity, $Values, $Connection) $Sp.Views[$List][$Identity] = $Values; $Sp.Writes++ }
 function global:Get-PnPList { param($Identity, $Connection) [pscustomobject]@{ Id = $Identity } }
 function global:Get-PnPListItem {
     [CmdletBinding()]param($List, $PageSize, $Fields, $Id, $Query, $Connection)
@@ -145,7 +151,7 @@ function Add-Asset([int]$Number, [string]$Owner, [string]$Name, [long]$Size = 10
     $bytes = [byte[]]::new($Size); [Random]::new($Number).NextBytes($bytes)
     [IO.File]::WriteAllBytes($path, $bytes)
     $global:Immich[$id] = [ordered]@{
-        id = $id; ownerId = "owner-$Owner"; owner = $Owner; type = if ($Name -like '*.mp4') { 'VIDEO' } else { 'IMAGE' }; visibility = $Visibility
+        id = $id; ownerId = "owner-$Owner"; owner = $Owner; type = if ($Name -like '*.mp4') { 'VIDEO' } else { 'IMAGE' }; visibility = $Visibility; month = '2030-05'
         fileName = $Name; path = $path; sha1 = [Convert]::ToBase64String([Security.Cryptography.SHA1]::HashData($bytes)); bytes = $Size
         updatedAt = '2030-05-02T00:00:00Z'; exifUpdatedAt = '2030-05-02T00:00:00Z'; favorite = $false; livePhotoVideoId = $null; albums = @(); people = @()
     }
@@ -191,6 +197,17 @@ try {
     Assert-True ($output -match "1 assets are NOT backed up: their owner 'Eve'") 'Unlisted owners are reported'
 
     $output = Invoke-Sync @{ Apply = $true; Limit = 1 }
+    Assert-True ($output -match 'no filter columns yet') "A library without filter columns is refused: $output"
+    $filters = Join-Path $repository 'sync/Add-PhotoFilters.ps1'
+    $connection = [pscustomobject]@{ Url = 'https://sp.invalid/sites/test' }
+    Reset-Counters
+    & $filters -Connection $connection -SettingsPath (Join-Path $root 'settings.json') 6>$null
+    Assert-Equal 0 $Sp.Writes 'Adding filters is a dry run by default'
+    foreach ($time in 1, 2) { & $filters -Connection $connection -SettingsPath (Join-Path $root 'settings.json') -Apply 6>$null }
+    Assert-Equal 'All photos,2030,Favorites,Videos' ($Sp.Views['Lib A'].Keys -join ',') 'The views are added once'
+    Assert-Equal 'True,TILES' "$($Sp.Views['Lib A']['All photos'].DefaultView),$($Sp.Views['Lib A']['2030'].ViewType2)" 'Views show thumbnails'
+
+    $output = Invoke-Sync @{ Apply = $true; Limit = 1 }
     Assert-Equal 1 $Sp.Uploads "Limit is respected: $output"
 
     $output = Invoke-Sync @{ Apply = $true }
@@ -207,11 +224,16 @@ try {
 
     $global:Immich[$plain].favorite = $true
     $global:Immich[$odd].albums = @(@{ albumId = 'x'; albumName = 'Holiday' })
+    $global:Immich[$odd].people = @('Zoe', 'Adam, Jr')
     $output = Invoke-Sync @{ Apply = $true }
     Assert-True ($output -match '2 succeeded, 0 failed') "Changed details are refreshed: $output"
     Assert-Equal '0,0' "$($Sp.Uploads),$($Sp.Downloads)" 'Changed details move no files'
     Assert-Equal 'Holiday' (Get-Stored $odd).AlbumNames 'The album is stored'
     Assert-True ((Get-Stored $plain).ImmichAssetJson.Contains('"isFavorite":true')) 'The favourite is stored'
+
+    $shown = (Find-File 'Lib A' { $_.Fields.ImmichAssetId -ceq $odd }).Fields
+    Assert-Equal 'Adam, Jr|Zoe / Holiday / Nowhere / Photo / False' "$($shown.PhotoPeople -join '|') / $($shown.PhotoAlbums) / $($shown.PhotoCity) / $($shown.PhotoKind) / $($shown.PhotoFavorite)" 'Filter columns are filled in'
+    Assert-Equal $true (Find-File 'Lib A' { $_.Fields.ImmichAssetId -ceq $plain }).Fields.PhotoFavorite 'The favourite can be filtered'
 
     # Interrupted right after the upload, or before the metadata is confirmed.
     foreach ($moment in 'stamp', 'confirm') {
@@ -260,6 +282,11 @@ try {
     Assert-True ($output -match 'THREW: 1 assets failed') "Audit finds a damaged file: $output"
 
     . (Join-Path $repository 'sync/Sync.ps1')
+    # A busy year is split so that no view exceeds its capacity.
+    $busy = foreach ($month in 1..12) { foreach ($n in 1..900) { [pscustomobject]@{ month = '2031-{0:00}' -f $month; favorite = $false; type = 'IMAGE'; visibility = 'timeline' } } }
+    Assert-Equal '2031 Sep-Dec,2031 May-Aug,2031 Jan-Apr,Favorites,Videos' (@(Get-ViewPlan $busy).Title -join ',') 'Busy years are split'
+    Assert-True (@(Get-ViewPlan $busy)[0].Query -match '2031-09-01T00.*2032-01-01T00') 'Split views cover their months'
+
     # Each asset belongs to exactly one part.
     $global:Immich.Keys | ForEach-Object { $id = $_; Assert-Equal 1 @(1..4 | Where-Object { Test-InPart $id $_ 4 }).Count 'Parts do not overlap or miss an asset' }
     $first = Add-Asset 11 Ann 'part-a.jpg'; $second = Add-Asset 12 Ann 'part-b.jpg'
