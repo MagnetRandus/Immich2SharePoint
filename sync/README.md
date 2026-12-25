@@ -39,6 +39,10 @@ Then add the filter columns and thumbnail views to the libraries. Without
 
 ## Browsing
 
+SharePoint copies its built-in **Title** column into JPEG files, which changes
+the archived original. Leave **Title** empty. The original file name is in the
+**File name** column instead.
+
 Each library opens as thumbnails, newest first, with views for each year, for
 favorites and for videos. Use the filter pane to narrow a view down by person,
 album, city or country.

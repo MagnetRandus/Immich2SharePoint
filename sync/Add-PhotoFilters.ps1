@@ -57,7 +57,7 @@ foreach ($owner in $settings.owners) {
             }
             $values = @{ ViewQuery = $plan.Query; Scope = $scope; ViewType2 = 'TILES' }
             if ($default) { $values.DefaultView = $true }
-            $null = Set-PnPView -List $library -Identity $plan.Title -Values $values -Connection $Connection -ErrorAction Stop
+            $null = Set-PnPView -List $library -Identity $plan.Title -Fields $script:ViewFields -Values $values -Connection $Connection -ErrorAction Stop
         }
         $default = $false
     }

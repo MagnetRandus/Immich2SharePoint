@@ -2,7 +2,10 @@
 
 # Internal name, display name, type, indexed. SharePoint cannot index a column
 # that holds several values, so People and Albums narrow down a view further.
+# The file name has its own column on purpose: SharePoint copies the built-in
+# Title column into JPEG files, which changes the archived original.
 $script:FilterColumns = @(
+    [pscustomobject]@{ Name = 'PhotoFileName'; Title = 'File name'; Type = 'Text'; Indexed = $false; Id = '3b0b6c52-6b0e-4c39-9a55-6d1f0c1d0007' }
     [pscustomobject]@{ Name = 'PhotoPeople'; Title = 'People'; Type = 'MultiChoice'; Indexed = $false; Id = '3b0b6c52-6b0e-4c39-9a55-6d1f0c1d0001' }
     [pscustomobject]@{ Name = 'PhotoAlbums'; Title = 'Albums'; Type = 'MultiChoice'; Indexed = $false; Id = '3b0b6c52-6b0e-4c39-9a55-6d1f0c1d0002' }
     [pscustomobject]@{ Name = 'PhotoFavorite'; Title = 'Favorite'; Type = 'Boolean'; Indexed = $true; Id = '3b0b6c52-6b0e-4c39-9a55-6d1f0c1d0003' }
@@ -10,7 +13,7 @@ $script:FilterColumns = @(
     [pscustomobject]@{ Name = 'PhotoCity'; Title = 'City'; Type = 'Text'; Indexed = $true; Id = '3b0b6c52-6b0e-4c39-9a55-6d1f0c1d0005' }
     [pscustomobject]@{ Name = 'PhotoCountry'; Title = 'Country'; Type = 'Text'; Indexed = $true; Id = '3b0b6c52-6b0e-4c39-9a55-6d1f0c1d0006' }
 )
-$script:ViewFields = @('DocIcon', 'LinkFilename', 'Title', 'DateTaken') + $script:FilterColumns.Name
+$script:ViewFields = @('DocIcon', 'LinkFilename', 'DateTaken') + $script:FilterColumns.Name
 
 # A view fails once its first filter matches more than 5,000 files. Staying well
 # below that leaves room for photos added later.
@@ -29,7 +32,7 @@ function Get-FilterValues([object]$Asset, [object]$Exif) {
     $people = [string[]]@($Asset.people | Where-Object { $_ } | ForEach-Object { & $limit $_ } | Sort-Object -Unique)
     $albums = [string[]]@($Asset.albums | ForEach-Object { $_.albumName } | Where-Object { $_ } | ForEach-Object { & $limit $_ } | Sort-Object -Unique)
     @{
-        Title         = & $limit $Asset.fileName
+        PhotoFileName = & $limit $Asset.fileName
         PhotoPeople   = if ($people.Count) { $people } else { $null }
         PhotoAlbums   = if ($albums.Count) { $albums } else { $null }
         PhotoFavorite = [bool]$Asset.favorite

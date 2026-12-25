@@ -400,7 +400,7 @@ function Sync-Asset {
             finally { Remove-Item -LiteralPath $source -Force -ErrorAction SilentlyContinue }
         }
     }
-    if (-not $verified) { Assert-ArchivedBytes $destination $file.id $Facts.sha256 $WorkDirectory $Connection }
+    if ($Plan.Photo -and -not $verified) { Assert-ArchivedBytes $destination $file.id $Facts.sha256 $WorkDirectory $Connection }
 
     $identity = Invoke-Graph $Connection 'read the file identity' GET "$drive/items/$($file.id)?`$select=id,webUrl,sharepointIds"
     $document = [pscustomobject]@{
@@ -422,6 +422,13 @@ function Sync-Asset {
         throw 'The columns beside the file were not stored correctly.'
     }
     Assert-StoredDate $stored['DateTaken'] $utc
+
+    # SharePoint can write column values into the file itself, so check it afterwards.
+    if ($verified) {
+        $size = [long](Invoke-Graph $Connection 'read the file size' GET "$drive/items/$($file.id)?`$select=id,size").size
+        if ($size -ne [long]$Facts.bytes) { throw 'The archived file differs from the original in Immich.' }
+    }
+    else { Assert-ArchivedBytes $destination $file.id $Facts.sha256 $WorkDirectory $Connection }
 
     # 3. The metadata. It counts as verified only after it has been read back.
     $list = $Settings.sharepoint.metadataList

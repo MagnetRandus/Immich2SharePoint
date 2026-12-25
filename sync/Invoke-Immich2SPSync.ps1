@@ -14,6 +14,9 @@ database with SharePoint's lists and touch only what is new or changed.
 .PARAMETER Limit
 Handle at most this many assets. Use it for a trial.
 
+.PARAMETER AssetId
+Handle only these Immich assets. Use it to try out or repair particular files.
+
 .PARAMETER Part
 With -Parts, handle only this share of the assets. Start one run per part to
 upload several files at once: -Part 1 -Parts 4 to -Part 4 -Parts 4.
@@ -26,6 +29,7 @@ param(
     [Parameter(Mandatory)][object]$Connection,
     [string]$SettingsPath = (Join-Path $PSScriptRoot 'settings.local.json'),
     [string[]]$Owner,
+    [string[]]$AssetId,
     [ValidateRange(1, [int]::MaxValue)][int]$Limit = [int]::MaxValue,
     [ValidateRange(1, 16)][int]$Part = 1,
     [ValidateRange(1, 16)][int]$Parts = 1,
@@ -114,6 +118,7 @@ try {
             return
         }
     }
+    if ($AssetId) { $queue = @($queue | Where-Object { $AssetId -ccontains $_.Asset.id }) }
     $queue = @($queue | Select-Object -First $Limit)
 
     foreach ($library in @($owners.library | Sort-Object -Unique)) {

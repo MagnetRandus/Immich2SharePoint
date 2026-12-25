@@ -15,7 +15,7 @@ function Assert-Equal($Expected, $Actual, [string]$Message) {
 function Assert-True($Value, [string]$Message) { Assert-Equal $true ([bool]$Value) $Message }
 
 # --- Fake SharePoint -----------------------------------------------------
-$global:Sp = @{ Lists = @{}; Folders = @{}; Sessions = @{}; NextId = 1; Uploads = 0; Downloads = 0; Writes = 0; Chunks = @(); FailChunk = 0; Fail = $null; Busy = 0; Columns = @{}; Views = @{} }
+$global:Sp = @{ Lists = @{}; Folders = @{}; Sessions = @{}; NextId = 1; Uploads = 0; Downloads = 0; Writes = 0; Chunks = @(); FailChunk = 0; Fail = $null; Busy = 0; Rewrites = $false; Columns = @{}; Views = @{} }
 function global:Reset-Counters { $Sp.Uploads = 0; $Sp.Downloads = 0; $Sp.Writes = 0; $Sp.Chunks = @() }
 foreach ($name in 'Lib A', 'Lib B', 'Photo Metadata List') { $Sp.Lists[$name] = [Collections.Generic.List[object]]::new() }
 function global:Copy-Fields($Fields) { $copy = [Collections.Generic.Dictionary[string, object]]::new(); foreach ($k in $Fields.Keys) { $copy[$k] = $Fields[$k] }; $copy }
@@ -25,7 +25,7 @@ function global:Get-PnPField { [CmdletBinding()]param($List, $Connection) $Sp.Co
 function global:Add-PnPFieldFromXml { [CmdletBinding()]param($List, $FieldXml, $Connection) $field = ([xml]$FieldXml).Field; $Sp.Columns[$List][$field.Name] = $field.Type; $Sp.Writes++ }
 function global:Get-PnPView { [CmdletBinding()]param($List, $Connection) $Sp.Views[$List].Keys | ForEach-Object { [pscustomobject]@{ Title = $_ } } }
 function global:Add-PnPView { [CmdletBinding()]param($List, $Title, $Fields, $Query, $RowLimit, [switch]$Paged, $Connection) if ($Sp.Views[$List].Contains($Title)) { throw 'view exists' }; $null = [xml]"<Query>$Query</Query>"; $Sp.Views[$List][$Title] = @{}; $Sp.Writes++ }
-function global:Set-PnPView { [CmdletBinding()]param($List, $Identity, $Values, $Connection) $Sp.Views[$List][$Identity] = $Values; $Sp.Writes++ }
+function global:Set-PnPView { [CmdletBinding()]param($List, $Identity, $Fields, $Values, $Connection) $Sp.Views[$List][$Identity] = $Values; $Sp.Writes++ }
 function global:Get-PnPList { param($Identity, $Connection) [pscustomobject]@{ Id = $Identity } }
 function global:Get-PnPListItem {
     [CmdletBinding()]param($List, $PageSize, $Fields, $Id, $Query, $Connection)
@@ -48,7 +48,12 @@ function global:Set-PnPListItem {
     $Sp.Writes++
     if ($Sp.Busy -gt 0) { $Sp.Busy--; throw 'Version conflict.' }
     if (($Sp.Fail -ceq 'confirm' -and $Values['ArchiveStatus'] -ceq 'verified') -or ($Sp.Fail -ceq 'stamp' -and $Values.Contains('PhotoYear'))) { $Sp.Fail = $null; throw 'synthetic interruption' }
-    Set-Fields ($Sp.Lists[$List] | Where-Object { $_.Fields['ID'] -eq $Identity }) $Values
+    $item = $Sp.Lists[$List] | Where-Object { $_.Fields['ID'] -eq $Identity }
+    Set-Fields $item $Values
+    # Like SharePoint, copy the title into a JPEG. Rewrites stands for any other column doing so.
+    if ($item['Path'] -like '*.jpg' -and ($Values.Contains('Title') -or $Sp.Rewrites)) {
+        $item.Bytes = [byte[]]($item.Bytes + 0); $item.Fields.File_x0020_Size = "$($item.Bytes.Length)"
+    }
 }
 function global:Add-PnPListItem {
     [CmdletBinding()]param($List, $Values, $Connection)
@@ -109,7 +114,8 @@ function global:Invoke-RestMethod {
             return [pscustomobject]@{ uploadUrl = $url }
         }
         '^drives/([^/]+)/items/(\d+)\?' {
-            return [pscustomobject]@{ webUrl = "https://sp.invalid/$($Matches[2])"; sharepointIds = [pscustomobject]@{ listItemId = $Matches[2]; listItemUniqueId = "unique-$($Matches[2])" } }
+            $library, $id = $Matches[1], $Matches[2]
+            return [pscustomobject]@{ size = (Find-File $library { $_.Fields.ID -eq $id }).Bytes.Length; webUrl = "https://sp.invalid/$id"; sharepointIds = [pscustomobject]@{ listItemId = $id; listItemUniqueId = "unique-$id" } }
         }
     }
     throw "Unexpected request: $Method $path"
@@ -246,6 +252,19 @@ try {
         Assert-Equal 'verified' (Get-Stored $late).ArchiveStatus "An interrupted asset is completed ($moment): $output"
     }
 
+    # SharePoint rewriting a file while its columns are filled in must not pass as success.
+    $Sp.Rewrites = $true
+    $rewritten = Add-Asset 20 Ann 'rewritten.jpg'
+    $global:Immich[$odd].favorite = $true
+    $output = Invoke-Sync @{ Apply = $true; AssetId = $rewritten, $odd }
+    Assert-True ($output -match '0 succeeded, 2 failed') "A rewritten file is reported: $output"
+    $Sp.Rewrites = $false
+    foreach ($id in $rewritten, $odd) { $null = $Sp.Lists['Lib A'].Remove((Find-File 'Lib A' { $_.Fields.ImmichAssetId -ceq $id })) }
+    $output = Invoke-Sync @{ Apply = $true; AssetId = $rewritten }
+    Assert-True ($output -match '1 succeeded, 0 failed') "Only the chosen asset is handled: $output"
+    $output = Invoke-Sync @{ Apply = $true }
+    Assert-True ($output -match '1 succeeded, 0 failed') "The other one is restored: $output"
+
     # A file deleted from SharePoint is put back.
     $gone = Find-File 'Lib A' { $_.Fields.ImmichAssetId -ceq $late }
     $null = $Sp.Lists['Lib A'].Remove($gone)
@@ -275,7 +294,7 @@ try {
     Remove-Item (Join-Path $root 'huge')
 
     $output = Invoke-Sync @{ Audit = $true }
-    Assert-True ($output -match '6 succeeded, 0 failed') "Audit passes: $output"
+    Assert-True ($output -match '7 succeeded, 0 failed') "Audit passes: $output"
     Assert-Equal 0 $Sp.Writes 'Audit writes nothing'
     (Find-File 'Lib B' { $_.Fields.ImmichAssetId -ceq $next }).Bytes[0] = (Find-File 'Lib B' { $_.Fields.ImmichAssetId -ceq $next }).Bytes[0] -bxor 1
     $output = Invoke-Sync @{ Audit = $true }
