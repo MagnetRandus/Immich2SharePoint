@@ -7,7 +7,7 @@ overwritten or deleted.
 - **Each asset is uploaded once.** It is recognised by its Immich ID, so renaming
   or moving it in Immich does not upload it again.
 - **Later runs only handle what is new or changed.** A new favourite, album,
-  person or description updates the details and leaves the file alone.
+  person, tag or description updates the details and leaves the file alone.
 - **Uploads are checked.** Each new file is downloaded once and compared with
   the original before it counts as archived.
 - **Problems do not hold up the rest.** Failures are listed and tried again on
@@ -26,9 +26,9 @@ and SSH access to the Immich host. The SSH user must be able to run `docker` and
 `python3` there.
 
 Copy `settings.example.json` to `settings.local.json`, which Git ignores, and
-fill it in. `name` must match the person's name in Immich exactly. Each person
-needs their own read-only Immich API key, saved in the file named by
-`apiKeyFile`. `sshTarget` is a host alias from your SSH configuration, or user and host.
+fill it in. `name` must match the person's name in Immich exactly. `sshTarget` is
+a host alias from your SSH configuration, or user and host. No Immich API keys
+are needed: the details come from Immich's database over the same SSH connection.
 
 ## Running
 

@@ -81,7 +81,7 @@ try {
     $known = @($settings.owners.name)
     $unlisted = @($all | Where-Object { $known -cnotcontains $_.owner })
     $selected = @($all | Where-Object { $libraries.ContainsKey($_.owner) })
-    # Immich's API does not serve its PIN-locked folder, and a shared archive is no place for it.
+    # A shared archive is no place for what someone put behind a PIN.
     $locked = @($selected | Where-Object visibility -CEQ 'locked')
     $plans = @($selected | Where-Object visibility -CNE 'locked' | ForEach-Object { Get-AssetPlan $_ $libraries[$_.owner].library $index })
 
@@ -110,13 +110,6 @@ try {
     $queue = @($queue | Select-Object -First $Limit)
 
     # 3. Work through it in small groups, so an interruption loses little.
-    $keys = @{}
-    if (-not $Audit) {
-        foreach ($entry in $owners) {
-            $keys[$entry.name] = (Get-Content -LiteralPath (Resolve-HomePath $entry.apiKeyFile) -Raw).Trim()
-            if (-not $keys[$entry.name]) { throw "The API key file for '$($entry.name)' is empty." }
-        }
-    }
     $report = Join-Path $root "$(Split-Path $work -Leaf).log"
     $done = 0
     $consecutive = 0
@@ -147,7 +140,7 @@ try {
                         Write-JsonLines @($plan.Asset) $one
                         Invoke-ImmichSource fetch $Path $one
                     }
-                    Sync-Asset -Plan $plan -Facts $fact -Settings $settings -ApiKey $keys[$plan.Asset.owner] `
+                    Sync-Asset -Plan $plan -Facts $fact -Settings $settings `
                         -FetchOriginal $fetch -WorkDirectory $work -Connection $Connection
                 }
                 $done++

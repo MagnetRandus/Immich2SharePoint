@@ -6,7 +6,8 @@ server container, so any path Immich itself can read works, whatever
 characters it contains.
 
   list     every active asset, one JSON object per line
-  inspect  SHA-256, size and ExifTool metadata for the assets given
+  inspect  everything Immich and ExifTool know about the assets given,
+           plus the SHA-256 and size of their originals
   fetch    copy one original to a local file
 """
 from __future__ import annotations
@@ -15,6 +16,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -49,7 +51,8 @@ SELECT jsonb_build_object(
                               ORDER BY al.id), '[]'::jsonb)
     FROM album_asset aa JOIN album al ON al.id = aa."albumId"
     WHERE aa."assetId" = a.id AND al."deletedAt" IS NULL),
-  'people', {people}
+  'people', {people},
+  'tags', {tags}
 )
 FROM asset a
 JOIN "user" u ON u.id = a."ownerId"
@@ -58,19 +61,62 @@ WHERE a."deletedAt" IS NULL AND a.status = 'active'
 ORDER BY a."createdAt", a.id;
 """
 
-# Immich has changed how faces refer to people, so ask which column exists.
-FACE_COLUMN_SQL = """
-SELECT column_name FROM information_schema.columns
-WHERE table_name = 'asset_face' AND column_name IN ('personId', 'personGroupId');
+# The rows Immich's own API builds its answers from, whole, so columns added by
+# later Immich versions are kept too.
+DETAILS_SQL = """
+SELECT jsonb_build_object(
+  'id', a.id,
+  'localClock', to_char(a."localDateTime" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS'),
+  'asset', to_jsonb(a) || jsonb_build_object(
+    'checksum', encode(a.checksum, 'base64'), 'ownerName', u.name, 'tags', {tags}, 'faces', {faces}),
+  'exif', coalesce((SELECT to_jsonb(e) FROM asset_exif e WHERE e."assetId" = a.id), '{}'::jsonb),
+  'custom', {custom}
+)
+FROM asset a JOIN "user" u ON u.id = a."ownerId"
+WHERE a.id IN ({ids});
 """
-PEOPLE_SQL = """(
-    SELECT coalesce(jsonb_agg(DISTINCT p.name), '[]'::jsonb)
-    FROM asset_face f JOIN person p ON {join}
-    WHERE f."assetId" = a.id AND f."deletedAt" IS NULL AND p.name <> '')"""
+
+# Immich renames columns between versions, so ask which ones exist.
+COLUMNS_SQL = """
+SELECT table_name || '.' || column_name FROM information_schema.columns
+WHERE table_name IN ('asset_face', 'tag_asset', 'asset_metadata');
+"""
 PEOPLE_JOINS = {
-    "personId": 'p.id = f."personId"',
-    "personGroupId": 'p."personGroupId" = f."personGroupId" AND p."ownerId" = a."ownerId"',
+    "asset_face.personId": 'p.id = f."personId"',
+    "asset_face.personGroupId": 'p."personGroupId" = f."personGroupId" AND p."ownerId" = a."ownerId"',
 }
+TAG_JOINS = {
+    "tag_asset.tagId": 't.id = ta."tagId" AND ta."assetId" = a.id',
+    "tag_asset.tagsId": 't.id = ta."tagsId" AND ta."assetsId" = a.id',
+}
+
+
+def schema_parts(columns: list[str]) -> dict[str, str]:
+    """The parts of the queries that depend on the Immich version."""
+    parts = dict.fromkeys(("people", "faces", "tags", "custom"), "'[]'::jsonb")
+    person = next((PEOPLE_JOINS[name] for name in PEOPLE_JOINS if name in columns), None)
+    if person:
+        faces = f"""FROM asset_face f LEFT JOIN person p ON {person}
+    WHERE f."assetId" = a.id AND f."deletedAt" IS NULL"""
+        parts["people"] = f"""(
+    SELECT coalesce(jsonb_agg(DISTINCT p.name), '[]'::jsonb) {faces} AND p.name <> '')"""
+        parts["faces"] = f"""(
+    SELECT coalesce(jsonb_agg(to_jsonb(f) || jsonb_build_object('personName', p.name) ORDER BY f.id), '[]'::jsonb) {faces})"""
+    tag = next((TAG_JOINS[name] for name in TAG_JOINS if name in columns), None)
+    if tag:
+        parts["tags"] = f"""(
+    SELECT coalesce(jsonb_agg(t.value ORDER BY t.value), '[]'::jsonb) FROM tag t JOIN tag_asset ta ON {tag})"""
+    if "asset_metadata.assetId" in columns:
+        parts["custom"] = """(
+    SELECT coalesce(jsonb_agg(to_jsonb(m) ORDER BY m.key), '[]'::jsonb) FROM asset_metadata m WHERE m."assetId" = a.id)"""
+    return parts
+
+
+def fill(sql: str, parts: dict[str, str]) -> str:
+    for name, text in parts.items():
+        sql = sql.replace("{" + name + "}", text)
+    return sql
+
 
 INSPECT_PROGRAM = r'''
 import base64, gzip, json, subprocess, sys
@@ -137,10 +183,8 @@ class Immich:
         return [line for line in output.decode("utf-8").split("\n") if line.strip()]
 
     def list_assets(self) -> list[dict]:
-        columns = self._query(FACE_COLUMN_SQL)
-        join = next((PEOPLE_JOINS[name] for name in PEOPLE_JOINS if name in columns), None)
-        people = PEOPLE_SQL.format(join=join) if join else "'[]'::jsonb"
-        assets = [json.loads(line) for line in self._query(LIST_SQL.replace("{people}", people))]
+        sql = fill(LIST_SQL, schema_parts(self._query(COLUMNS_SQL)))
+        assets = [json.loads(line) for line in self._query(sql)]
         for asset in assets:
             asset["fingerprint"] = fingerprint(asset)
         return assets
@@ -150,7 +194,28 @@ class Immich:
                "assets": [{"id": a["id"], "path": a["path"]} for a in assets]}
         output = self._ssh(["python3", "-c", INSPECT_PROGRAM], "Inspecting originals",
                            json.dumps(job).encode("utf-8"))
-        return [json.loads(line) for line in output.decode("utf-8").splitlines() if line]
+        results = [json.loads(line) for line in output.decode("utf-8").split("\n") if line]
+        details = self._details([a["id"] for a in assets])
+        for result in results:
+            if "error" in result:
+                continue
+            row = details.get(result["id"])
+            if row is None:
+                result["error"] = "no longer in Immich"
+                continue
+            result["localClock"] = row["localClock"]
+            for name in ("asset", "exif", "custom"):
+                # Text, so that it is stored exactly as it is written here.
+                key = "exifRow" if name == "exif" else name
+                result[key] = json.dumps(row[name], ensure_ascii=False, separators=(",", ":"))
+        return results
+
+    def _details(self, ids: list[str]) -> dict[str, dict]:
+        if not all(re.fullmatch(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", i) for i in ids):
+            raise SourceError("unexpected asset ID")
+        parts = schema_parts(self._query(COLUMNS_SQL))
+        parts["ids"] = ", ".join(f"'{i}'" for i in ids)
+        return {row["id"]: row for row in map(json.loads, self._query(fill(DETAILS_SQL, parts)))}
 
     def fetch(self, path: str, destination: Path) -> None:
         if not path.startswith("/"):

@@ -164,14 +164,10 @@ function Get-Optional([object]$InputObject, [string]$Name) {
     if ($null -ne $property) { $property.Value }
 }
 
-function Get-DateTaken([object]$ImmichAsset, [object]$Exif) {
+function Get-DateTaken([object]$LocalClock, [object]$Exif) {
     # Immich's local time comes first: it is right for videos, whose embedded
     # time is UTC, and it follows corrections made in Immich.
-    foreach ($candidate in @(
-        (Get-Optional $ImmichAsset 'localDateTime'),
-        (Get-Optional $Exif 'ExifIFD:DateTimeOriginal'),
-        (Get-Optional $Exif 'QuickTime:CreateDate'),
-        (Get-Optional $ImmichAsset 'fileCreatedAt'))) {
+    foreach ($candidate in @($LocalClock, (Get-Optional $Exif 'ExifIFD:DateTimeOriginal'), (Get-Optional $Exif 'QuickTime:CreateDate'))) {
         if ($candidate -is [datetime]) { $candidate = $candidate.ToString('yyyy-MM-ddTHH:mm:ss') }
         # Keep the clock reading only; a zone suffix must not shift it.
         if ([string]$candidate -match '^(\d{4})[:-](\d\d)[:-](\d\d)[T ](\d\d:\d\d:\d\d)') {
@@ -212,16 +208,6 @@ function Get-ArchivePath([object]$Asset, [datetime]$Clock) {
     '{0:yyyy}/{0:MM}/{1}{2}' -f $Clock, $Asset.id, $extension
 }
 
-function Get-RawJsonProperty([string]$Json, [string]$Name) {
-    $document = [Text.Json.JsonDocument]::Parse($Json)
-    try {
-        $element = [Text.Json.JsonElement]::new()
-        if ($document.RootElement.TryGetProperty($Name, [ref]$element)) { return $element.GetRawText() }
-        '{}'
-    }
-    finally { $document.Dispose() }
-}
-
 function Get-PackedMetadata([Collections.IDictionary]$Payloads) {
     # Oversized metadata must never keep a photo from being archived. Everything
     # ExifTool reads is still inside the original file, so that is what gives way.
@@ -234,14 +220,15 @@ function Get-PackedMetadata([Collections.IDictionary]$Payloads) {
 }
 
 function Get-MetadataValues {
-    param([object]$Plan, [object]$Facts, [object]$ImmichAsset, [object]$Date, [datetime]$Utc, [object]$Document, [object]$Packed)
+    param([object]$Plan, [object]$Facts, [object]$Embedded, [object]$Date, [datetime]$Utc, [object]$Document, [object]$Packed)
     $asset = $Plan.Asset
-    $exif = Get-Optional $ImmichAsset 'exifInfo'
+    $row = $Facts.asset | ConvertFrom-Json
+    $exif = $Facts.exifRow | ConvertFrom-Json
     $values = [ordered]@{
         Title = [string]$asset.fileName; ImmichAssetId = $asset.id
         OriginalSha256 = $Facts.sha256; OriginalByteLength = $Facts.bytes
         OriginalFileName = [string]$asset.fileName
-        OriginalMimeType = [string]((Get-Optional $ImmichAsset 'originalMimeType') ?? 'application/octet-stream')
+        OriginalMimeType = [string]((Get-Optional $Embedded 'File:MIMEType') ?? 'application/octet-stream')
         ImmichSha1 = [string]$asset.sha1; MediaType = [string]$asset.type
         DateTimeOriginal = $Utc.ToString('o'); DateTimeOriginalRaw = $Date.Raw
         PhotoLibraryName = $Plan.Library; PhotoLibraryItemId = $Document.ItemId
@@ -249,8 +236,8 @@ function Get-MetadataValues {
         AlbumNames = @($asset.albums | ForEach-Object { $_.albumName }) -join '; '
         LastSyncedAt = [datetime]::UtcNow.ToString('o')
     }
-    foreach ($map in @(@('Width', 'width'), @('Height', 'height'))) {
-        $value = Get-Optional $ImmichAsset $map[1]
+    foreach ($map in @(@('Width', 'width', 'exifImageWidth'), @('Height', 'height', 'exifImageHeight'))) {
+        $value = (Get-Optional $row $map[1]) ?? (Get-Optional $exif $map[2])
         if ($null -ne $value) { $values[$map[0]] = $value }
     }
     # Written even when empty, so clearing a value in Immich clears it here too.
@@ -332,13 +319,9 @@ function Assert-ArchivedBytes([object]$Destination, [string]$DriveItemId, [strin
     finally { Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue }
 }
 
-function Get-ImmichJson([string]$Uri, [string]$ApiKey) {
-    (Invoke-WithRetry { Invoke-WebRequest -Uri $Uri -Headers @{ 'x-api-key' = $ApiKey } -ErrorAction Stop }).Content
-}
-
 function Sync-Asset {
     # $FetchOriginal is called with a path and must place the original there.
-    param([object]$Plan, [object]$Facts, [object]$Settings, [string]$ApiKey, [scriptblock]$FetchOriginal, [string]$WorkDirectory, [object]$Connection)
+    param([object]$Plan, [object]$Facts, [object]$Settings, [scriptblock]$FetchOriginal, [string]$WorkDirectory, [object]$Connection)
     if ($Plan.State -cnotin 'New', 'Changed', 'Incomplete') { throw "Nothing to do for state $($Plan.State)." }
     $asset = $Plan.Asset
     if ($Facts.sha256 -notmatch '^[0-9a-f]{64}$') { throw 'The original could not be hashed.' }
@@ -346,19 +329,15 @@ function Sync-Asset {
         throw 'CONFLICT: the original in Immich differs from the archived file.'
     }
 
-    $api = "$($Settings.immich.apiUrl.TrimEnd('/'))/api/assets/$($asset.id)"
-    $assetJson = Get-ImmichJson $api $ApiKey
-    $customJson = Get-ImmichJson "$api/metadata" $ApiKey
-    $immichAsset = $assetJson | ConvertFrom-Json
-    if ($immichAsset.id -cne $asset.id -or $immichAsset.ownerId -cne $asset.ownerId) { throw 'The Immich API returned a different asset.' }
-    $date = Get-DateTaken $immichAsset @($Facts.exif | ConvertFrom-Json)[0]
+    $exif = @($Facts.exif | ConvertFrom-Json)[0]
+    $date = Get-DateTaken $Facts.localClock $exif
     $utc = ConvertTo-SiteUtc $date.Clock $Connection
 
     # Build everything that could fail before changing SharePoint.
     $content = Get-PackedMetadata ([ordered]@{
-        ImmichAssetJson = $assetJson
-        ImmichExifJson = Get-RawJsonProperty $assetJson 'exifInfo'
-        ImmichCustomMetadataJson = $customJson
+        ImmichAssetJson = $Facts.asset
+        ImmichExifJson = $Facts.exifRow
+        ImmichCustomMetadataJson = $Facts.custom
         EmbeddedExifToolJson = $Facts.exif
         VideoAudioMetadataJson = if ($asset.type -ceq 'VIDEO') { '{"sameAs":"EmbeddedExifToolJson"}' } else { '{"assetType":"IMAGE","streams":[]}' }
         AlbumMembershipJson = ConvertTo-Json @($asset.albums) -Compress
@@ -414,7 +393,7 @@ function Sync-Asset {
 
     # 3. The metadata. It counts as verified only after it has been read back.
     $list = $Settings.sharepoint.metadataList
-    $values = Get-MetadataValues $Plan $Facts $immichAsset $date $utc $document $content.Packed
+    $values = Get-MetadataValues $Plan $Facts $exif $date $utc $document $content.Packed
     $values.ArchiveStatus = 'pending'
     if ($Plan.Metadata) {
         $itemId = $Plan.Metadata.ItemId

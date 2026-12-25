@@ -114,13 +114,7 @@ function global:Invoke-WebRequest {
         $Sp.Downloads++
         [IO.File]::WriteAllBytes($OutFile, (Find-File $library { $_.Fields.ID -eq $id }).Bytes); return
     }
-    $null = $Uri -match '/api/assets/([^/]+)(/metadata)?$'
-    if ($Matches[2]) { return [pscustomobject]@{ Content = '[]' } }
-    $asset = $global:Immich[$Matches[1]]
-    if ($Headers['x-api-key'] -cne "key-$($asset.owner)") { throw (New-HttpFailure 403) }
-    [pscustomobject]@{ Content = ConvertTo-Json -Compress ([ordered]@{
-        id = $asset.id; ownerId = $asset.ownerId; localDateTime = '2030-05-01T23:30:00.000Z'; isFavorite = $asset.favorite
-        exifInfo = @{ make = 'Synthetic'; city = 'Nowhere'; latitude = 1.5; longitude = $null; description = 'é "quoted"' } }) }
+    throw "Unexpected request: $Uri"
 }
 
 # --- Fake Immich host: `ssh host command` runs the command here ------------
@@ -133,7 +127,8 @@ Set-Content (Join-Path $bin 'docker') @"
 shift; [ "`$1" = -i ] && shift
 container="`$1"; shift
 if [ "`$container" = db ]; then
-  if grep -q information_schema; then echo personId; else cat '$root/database'; fi; exit
+  query=`$(cat)
+  case "`$query" in *information_schema*) echo asset_face.personId;; *localClock*) cat '$root/details';; *) cat '$root/database';; esac; exit
 fi
 case "`$*" in *exiftool-vendored*) echo '$exiftool'; exit;; esac
 exec "`$@"
@@ -157,6 +152,13 @@ function Add-Asset([int]$Number, [string]$Owner, [string]$Name, [long]$Size = 10
 }
 function Invoke-Sync([hashtable]$Options = @{}) {
     $global:Immich.Values | ForEach-Object { ConvertTo-Json $_ -Compress -Depth 5 } | Set-Content (Join-Path $root 'database')
+    $global:Immich.Values | ForEach-Object {
+        ConvertTo-Json -Compress -Depth 5 @{
+            id = $_.id; localClock = '2030-05-01T23:30:00'; custom = @()
+            asset = @{ id = $_.id; isFavorite = $_.favorite; width = 40; localDateTime = '2030-05-01T23:30:00+00:00' }
+            exif = @{ make = 'Synthetic'; city = 'Nowhere'; latitude = 1.5; longitude = $null; description = 'é "quoted"'; exifImageHeight = 30 }
+        }
+    } | Set-Content (Join-Path $root 'details')
     Reset-Counters
     $lines = [Collections.Generic.List[string]]::new()
     try {
@@ -169,11 +171,10 @@ function Invoke-Sync([hashtable]$Options = @{}) {
 function Get-Stored([string]$Id) { ($Sp.Lists['Photo Metadata List'] | Where-Object { $_.Fields.ImmichAssetId -ceq $Id }).Fields }
 
 try {
-    foreach ($owner in 'Ann', 'Bob') { Set-Content (Join-Path $root "$owner.key") "key-$owner" }
     ConvertTo-Json -Depth 5 @{
-        immich = @{ apiUrl = 'http://immich.invalid'; sshTarget = 'host'; serverContainer = 'server'; databaseContainer = 'db' }
+        immich = @{ sshTarget = 'host'; serverContainer = 'server'; databaseContainer = 'db' }
         sharepoint = @{ metadataList = 'Photo Metadata List' }; workDirectory = Join-Path $root 'work'
-        owners = @(@{ name = 'Ann'; library = 'Lib A'; apiKeyFile = Join-Path $root 'Ann.key' }, @{ name = 'Bob'; library = 'Lib B'; apiKeyFile = Join-Path $root 'Bob.key' })
+        owners = @(@{ name = 'Ann'; library = 'Lib A' }, @{ name = 'Bob'; library = 'Lib B' })
     } | Set-Content (Join-Path $root 'settings.json')
 
     $plain = Add-Asset 1 Ann 'plain.jpg'
@@ -196,7 +197,8 @@ try {
     Assert-Equal '20971520,20971520,5242880' (($Sp.Chunks | Where-Object { $_ -gt 1000 }) -join ',') 'Large files go in pieces'
     Assert-Equal "2030/05/$odd.jpg" (Find-File 'Lib A' { $_.Fields.ImmichAssetId -ceq $odd }).Path 'Odd names are archived by ID'
     Assert-Equal $global:Immich[$odd].fileName (Get-Stored $odd).OriginalFileName 'The original name is kept'
-    Assert-Equal 'Nowhere' (Get-Stored $plain).GeoCity 'Details are stored'
+    Assert-Equal 'Nowhere,40,30,é "quoted"' ((Get-Stored $plain)['GeoCity', 'Width', 'Height', 'ImmichDescription'] -join ',') 'Details are stored'
+    Assert-Equal '23:30' (Get-Stored $plain).DateTimeOriginal.ToString('HH:mm') 'The capture time keeps its clock reading'
     Assert-True ($null -eq (Get-Stored $locked) -and $null -eq (Get-Stored $stranger)) 'Locked and unlisted assets are not archived'
 
     $output = Invoke-Sync @{ Apply = $true }
@@ -267,7 +269,7 @@ try {
 
     $reduced = Get-PackedMetadata ([ordered]@{ EmbeddedExifToolJson = [Convert]::ToBase64String($noise); ImmichAssetJson = '{}' })
     Assert-True $reduced.Payloads.EmbeddedExifToolJson.Contains('omitted') 'Metadata that still does not fit gives way'
-    Assert-Equal '2030-06-30 23:30' (Get-DateTaken ([pscustomobject]@{}) ([pscustomobject]@{ 'ExifIFD:DateTimeOriginal' = '2030:06:30 23:30:00+02:00' })).Clock.ToString('yyyy-MM-dd HH:mm') 'A zone suffix does not shift the clock'
+    Assert-Equal '2030-06-30 23:30' (Get-DateTaken $null ([pscustomobject]@{ 'ExifIFD:DateTimeOriginal' = '2030:06:30 23:30:00+02:00' })).Clock.ToString('yyyy-MM-dd HH:mm') 'A zone suffix does not shift the clock'
 
     Write-Host "PASS: $script:passed checks."
 }
