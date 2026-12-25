@@ -1,0 +1,59 @@
+# Archiving Immich to SharePoint
+
+Copies every active Immich asset to its owner's SharePoint library and keeps its
+details in the metadata list. Immich is only ever read. Nothing in SharePoint is
+overwritten or deleted.
+
+- **Each asset is uploaded once.** It is recognised by its Immich ID, so renaming
+  or moving it in Immich does not upload it again.
+- **Later runs only handle what is new or changed.** A new favourite, album,
+  person or description updates the details and leaves the file alone.
+- **Uploads are checked.** Each new file is downloaded once and compared with
+  the original before it counts as archived.
+- **Problems do not hold up the rest.** Failures are listed and tried again on
+  the next run. If an original no longer matches its archived file, the asset is
+  reported as a conflict and left as it is.
+
+Assets in Immich's PIN-locked folder, in its trash, or belonging to someone who
+is not in the settings file are not archived. Each run reports the number of
+locked and unlisted ones.
+
+## Setting up
+
+The libraries and the metadata list must already exist. The computer running
+this needs PowerShell 7.4 or later, PnP.PowerShell 3.4.1, Python 3.11 or later,
+and SSH access to the Immich host. The SSH user must be able to run `docker` and
+`python3` there.
+
+Copy `settings.example.json` to `settings.local.json`, which Git ignores, and
+fill it in. `name` must match the person's name in Immich exactly. Each person
+needs their own read-only Immich API key, saved in the file named by
+`apiKeyFile`. `sshTarget` is a host alias from your SSH configuration, or user and host.
+
+## Running
+
+Without `-Apply`, a run writes nothing to SharePoint. It reports what it would
+do and how much it would upload.
+
+```powershell
+./sync/Invoke-Immich2SPSync.ps1 -Connection $connection                    # dry run
+./sync/Invoke-Immich2SPSync.ps1 -Connection $connection -Apply -Limit 10   # trial
+./sync/Invoke-Immich2SPSync.ps1 -Connection $connection -Apply             # everything
+./sync/Invoke-Immich2SPSync.ps1 -Connection $connection -Audit -Limit 100  # re-check archived files
+```
+
+`$connection` is a PnP connection made with `Connect-PnPOnline -ReturnConnection`.
+Do not start a second run while one is still going.
+
+## Limits
+
+- Metadata that does not fit in SharePoint's text fields is shortened, and the
+  stored details say so. First the timed tags inside videos are left out, then
+  the ExifTool output. Both remain in the original file.
+- This archives photos and their details. It does not back up Immich's own
+  database, which a full restore of Immich needs.
+
+## Tests
+
+`pwsh tests/Sync.Tests.ps1` runs the whole sync against an invented Immich and
+SharePoint, without network access.

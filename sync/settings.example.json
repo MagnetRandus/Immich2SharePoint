@@ -1,0 +1,19 @@
+{
+  "immich": {
+    "apiUrl": "http://immich.example.invalid:2283",
+    "sshTarget": "immich-host",
+    "serverContainer": "immich_server",
+    "databaseContainer": "immich_postgres"
+  },
+  "sharepoint": {
+    "metadataList": "Photo Metadata List"
+  },
+  "owners": [
+    {
+      "name": "Example Person",
+      "library": "Example Library",
+      "apiKeyFile": "~/.config/immich2sp/example-person-key"
+    }
+  ],
+  "workDirectory": "~/.local/share/immich2sp"
+}

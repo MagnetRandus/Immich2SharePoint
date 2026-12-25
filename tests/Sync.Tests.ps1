@@ -1,0 +1,274 @@
+#Requires -Version 7.4
+# End-to-end test of the sync against an in-memory SharePoint and a fake Immich
+# host. Everything is invented and nothing leaves this machine.
+#   pwsh tests/Sync.Tests.ps1
+$ErrorActionPreference = 'Stop'
+$repository = Split-Path $PSScriptRoot
+$sync = Join-Path $repository 'sync/Invoke-Immich2SPSync.ps1'
+$root = Join-Path ([IO.Path]::GetTempPath()) "i2sp-test-$([guid]::NewGuid().ToString('N'))"
+$script:passed = 0
+
+function Assert-Equal($Expected, $Actual, [string]$Message) {
+    if ("$Expected" -cne "$Actual") { throw "FAILED: $Message. Expected '$Expected', got '$Actual'." }
+    $script:passed++
+}
+function Assert-True($Value, [string]$Message) { Assert-Equal $true ([bool]$Value) $Message }
+
+# --- Fake SharePoint -----------------------------------------------------
+$global:Sp = @{ Lists = @{}; Folders = @{}; Sessions = @{}; NextId = 1; Uploads = 0; Downloads = 0; Writes = 0; Chunks = @(); FailChunk = 0; Fail = $null }
+function global:Reset-Counters { $Sp.Uploads = 0; $Sp.Downloads = 0; $Sp.Writes = 0; $Sp.Chunks = @() }
+foreach ($name in 'Lib A', 'Lib B', 'Photo Metadata List') { $Sp.Lists[$name] = [Collections.Generic.List[object]]::new() }
+function global:Copy-Fields($Fields) { $copy = [Collections.Generic.Dictionary[string, object]]::new(); foreach ($k in $Fields.Keys) { $copy[$k] = $Fields[$k] }; $copy }
+function global:Get-PnPAccessToken { 'synthetic-token' }
+function global:Get-PnPList { param($Identity, $Connection) [pscustomobject]@{ Id = $Identity } }
+function global:Get-PnPListItem {
+    [CmdletBinding()]param($List, $PageSize, $Fields, $Id, $Query, $Connection)
+    foreach ($item in @($Sp.Lists[$List])) {
+        if ($Id -and $item.Fields['ID'] -ne $Id) { continue }
+        if ($Query -and -not $Query.Contains("'Text'>$($item.Fields['ImmichAssetId'])<")) { continue }
+        [pscustomobject]@{ FieldValues = Copy-Fields $item.Fields }
+    }
+}
+function global:Set-Fields($Item, $Values) {
+    foreach ($k in $Values.Keys) {
+        $value = $Values[$k]
+        if ($k -in 'DateTaken', 'DateTimeOriginal') { $value = [datetime]::Parse($value).ToUniversalTime() }
+        $Item.Fields[$k] = $value
+    }
+}
+function global:Set-PnPListItem {
+    [CmdletBinding()]param($List, $Identity, $Values, $UpdateType, $Connection)
+    if ($UpdateType -ne 'SystemUpdate') { throw 'Update would add a version.' }
+    $Sp.Writes++
+    if (($Sp.Fail -ceq 'confirm' -and $Values['ArchiveStatus'] -ceq 'verified') -or ($Sp.Fail -ceq 'stamp' -and $Values.Contains('PhotoYear'))) { $Sp.Fail = $null; throw 'synthetic interruption' }
+    Set-Fields ($Sp.Lists[$List] | Where-Object { $_.Fields['ID'] -eq $Identity }) $Values
+}
+function global:Add-PnPListItem {
+    [CmdletBinding()]param($List, $Values, $Connection)
+    $Sp.Writes++
+    if ($Sp.Lists[$List] | Where-Object { $_.Fields['ImmichAssetId'] -ceq $Values.ImmichAssetId }) { throw 'unique column violated' }
+    $item = @{ Fields = @{ ID = $Sp.NextId++ } }
+    Set-Fields $item $Values
+    $Sp.Lists[$List].Add($item)
+}
+function global:Invoke-PnPSPRestMethod {
+    param($Method, $Url, $Connection)
+    $clock = [uri]::UnescapeDataString(($Url -split '@date=')[1]).Trim("'")
+    [pscustomobject]@{ value = "${clock}Z" }
+}
+function global:New-HttpFailure([int]$Status) {
+    $e = [Exception]::new("HTTP $Status"); $e | Add-Member Response ([pscustomobject]@{ StatusCode = $Status }); $e
+}
+function global:Find-File([string]$Library, [scriptblock]$Match) { $Sp.Lists[$Library] | Where-Object $Match }
+function global:Invoke-RestMethod {
+    [CmdletBinding()]param($Method, $Uri, $Headers, $Body, $ContentType)
+    if ($Uri -like 'https://upload.invalid/*') {
+        $session = $Sp.Sessions[$Uri]
+        if ($Headers -and $Headers.Contains('Authorization')) { throw 'token sent to upload URL' }
+        if ($Method -eq 'Get') { return [pscustomobject]@{ nextExpectedRanges = @("$($session.Data.Length)-") } }
+        if ($Body.Length -ge 60MB) { throw (New-HttpFailure 413) }
+        if ($Sp.FailChunk -gt 0) { $Sp.FailChunk--; throw (New-HttpFailure 503) }
+        $null = $Headers['Content-Range'] -match 'bytes (\d+)-(\d+)/(\d+)'
+        if ([long]$Matches[1] -ne $session.Data.Length) { throw (New-HttpFailure 416) }
+        $session.Data.Write($Body, 0, $Body.Length); $Sp.Chunks += $Body.Length
+        if ($session.Data.Length -lt [long]$Matches[3]) { return [pscustomobject]@{ nextExpectedRanges = @() } }
+        $id = $Sp.NextId++; $Sp.Uploads++
+        $bytes = $session.Data.ToArray()
+        $Sp.Lists[$session.Library].Add(@{ Path = $session.Path; Bytes = $bytes; Fields = @{ ID = $id; File_x0020_Size = "$($bytes.Length)" } })
+        return [pscustomobject]@{ id = "$id" }
+    }
+    $path = [uri]::UnescapeDataString($Uri.Substring('https://graph.microsoft.com/v1.0/'.Length))
+    switch -Regex -CaseSensitive ($path) {
+        '^sites/[^/]+:/sites/test$' { return [pscustomobject]@{ id = 'site' } }
+        '^sites/site/lists/([^/]+)/drive$' { return [pscustomobject]@{ id = $Matches[1] } }
+        '^sites/site/lists/[^/]+/items/(\d+)/driveItem$' { return [pscustomobject]@{ id = $Matches[1] } }
+        '^drives/[^/]+/root$' { return [pscustomobject]@{ id = 'root' } }
+        '^drives/([^/]+)/root:/(.+)$' {
+            $library, $target = $Matches[1], $Matches[2]
+            $file = Find-File $library { $_.Path -ceq $target }
+            if ($file) { return [pscustomobject]@{ id = "$($file.Fields.ID)" } }
+            if ($Sp.Folders["$library/$target"]) { return [pscustomobject]@{ id = "F:$target" } }
+            throw (New-HttpFailure 404)
+        }
+        '^drives/([^/]+)/items/([^/]+)/children$' {
+            $library = $Matches[1]; $parent = if ($Matches[2] -eq 'root') { '' } else { $Matches[2].Substring(2) + '/' }
+            $folder = $parent + ($Body | ConvertFrom-Json).name
+            $Sp.Folders["$library/$folder"] = $true; return [pscustomobject]@{ id = "F:$folder" }
+        }
+        '^drives/([^/]+)/items/F:(.+):/(.+):/createUploadSession$' {
+            if ($null -ne $Body) { throw 'body not allowed' }
+            $url = "https://upload.invalid/$($Sp.NextId++)"
+            $Sp.Sessions[$url] = @{ Library = $Matches[1]; Path = "$($Matches[2])/$($Matches[3])"; Data = [IO.MemoryStream]::new() }
+            return [pscustomobject]@{ uploadUrl = $url }
+        }
+        '^drives/([^/]+)/items/(\d+)\?' {
+            return [pscustomobject]@{ webUrl = "https://sp.invalid/$($Matches[2])"; sharepointIds = [pscustomobject]@{ listItemId = $Matches[2]; listItemUniqueId = "unique-$($Matches[2])" } }
+        }
+    }
+    throw "Unexpected request: $Method $path"
+}
+function global:Invoke-WebRequest {
+    [CmdletBinding()]param($Method, $Uri, $Headers, $OutFile)
+    if ($Uri -match '/drives/([^/]+)/items/(\d+)/content$') {
+        $library, $id = [uri]::UnescapeDataString($Matches[1]), [int]$Matches[2]
+        $Sp.Downloads++
+        [IO.File]::WriteAllBytes($OutFile, (Find-File $library { $_.Fields.ID -eq $id }).Bytes); return
+    }
+    $null = $Uri -match '/api/assets/([^/]+)(/metadata)?$'
+    if ($Matches[2]) { return [pscustomobject]@{ Content = '[]' } }
+    $asset = $global:Immich[$Matches[1]]
+    if ($Headers['x-api-key'] -cne "key-$($asset.owner)") { throw (New-HttpFailure 403) }
+    [pscustomobject]@{ Content = ConvertTo-Json -Compress ([ordered]@{
+        id = $asset.id; ownerId = $asset.ownerId; localDateTime = '2030-05-01T23:30:00.000Z'; isFavorite = $asset.favorite
+        exifInfo = @{ make = 'Synthetic'; city = 'Nowhere'; latitude = 1.5; longitude = $null; description = 'é "quoted"' } }) }
+}
+
+# --- Fake Immich host: `ssh host command` runs the command here ------------
+$bin = New-Item -ItemType Directory -Path (Join-Path $root 'bin') -Force
+$disk = New-Item -ItemType Directory -Path (Join-Path $root 'disk') -Force
+$exiftool = Join-Path $bin 'exiftool'
+Set-Content (Join-Path $bin 'ssh') "#!/bin/sh`nshift`nexec sh -c `"`$1`"`n"
+Set-Content (Join-Path $bin 'docker') @"
+#!/bin/sh
+shift; [ "`$1" = -i ] && shift
+container="`$1"; shift
+if [ "`$container" = db ]; then
+  if grep -q information_schema; then echo personId; else cat '$root/database'; fi; exit
+fi
+case "`$*" in *exiftool-vendored*) echo '$exiftool'; exit;; esac
+exec "`$@"
+"@
+Set-Content $exiftool "#!/bin/sh`ntimed=no; for a in `"`$@`"; do [ `"`$a`" = -ee ] && timed=yes; done`nif [ `$timed = yes ] && [ -f '$root/huge' ]; then cat '$root/huge'; else echo '[{`"ExifIFD:DateTimeOriginal`":`"2030:05:01 23:30:00`"}]'; fi`n"
+& chmod +x (Join-Path $bin 'ssh') (Join-Path $bin 'docker') $exiftool
+$env:PATH = "$bin$([IO.Path]::PathSeparator)$env:PATH"
+
+$global:Immich = [ordered]@{}
+function Add-Asset([int]$Number, [string]$Owner, [string]$Name, [long]$Size = 1000, [string]$Visibility = 'timeline') {
+    $id = '00000000-0000-4000-8000-{0:d12}' -f $Number
+    $path = Join-Path $disk $Name
+    $bytes = [byte[]]::new($Size); [Random]::new($Number).NextBytes($bytes)
+    [IO.File]::WriteAllBytes($path, $bytes)
+    $global:Immich[$id] = [ordered]@{
+        id = $id; ownerId = "owner-$Owner"; owner = $Owner; type = if ($Name -like '*.mp4') { 'VIDEO' } else { 'IMAGE' }; visibility = $Visibility
+        fileName = $Name; path = $path; sha1 = [Convert]::ToBase64String([Security.Cryptography.SHA1]::HashData($bytes)); bytes = $Size
+        updatedAt = '2030-05-02T00:00:00Z'; exifUpdatedAt = '2030-05-02T00:00:00Z'; favorite = $false; livePhotoVideoId = $null; albums = @(); people = @()
+    }
+    $id
+}
+function Invoke-Sync([hashtable]$Options = @{}) {
+    $global:Immich.Values | ForEach-Object { ConvertTo-Json $_ -Compress -Depth 5 } | Set-Content (Join-Path $root 'database')
+    Reset-Counters
+    $lines = [Collections.Generic.List[string]]::new()
+    try {
+        & $sync -Connection ([pscustomobject]@{ Url = 'https://sp.invalid/sites/test' }) -SettingsPath (Join-Path $root 'settings.json') @Options *>&1 |
+            ForEach-Object { $lines.Add("$_") }
+    }
+    catch { $lines.Add("THREW: $($_.Exception.Message)") }
+    $lines -join "`n"
+}
+function Get-Stored([string]$Id) { ($Sp.Lists['Photo Metadata List'] | Where-Object { $_.Fields.ImmichAssetId -ceq $Id }).Fields }
+
+try {
+    foreach ($owner in 'Ann', 'Bob') { Set-Content (Join-Path $root "$owner.key") "key-$owner" }
+    ConvertTo-Json -Depth 5 @{
+        immich = @{ apiUrl = 'http://immich.invalid'; sshTarget = 'host'; serverContainer = 'server'; databaseContainer = 'db' }
+        sharepoint = @{ metadataList = 'Photo Metadata List' }; workDirectory = Join-Path $root 'work'
+        owners = @(@{ name = 'Ann'; library = 'Lib A'; apiKeyFile = Join-Path $root 'Ann.key' }, @{ name = 'Bob'; library = 'Lib B'; apiKeyFile = Join-Path $root 'Bob.key' })
+    } | Set-Content (Join-Path $root 'settings.json')
+
+    $plain = Add-Asset 1 Ann 'plain.jpg'
+    $odd = Add-Asset 2 Ann "IMG+1 (é) 'a' `$(x) & b.JPG"
+    $video = Add-Asset 3 Bob 'big.mp4' 45MB
+    $locked = Add-Asset 4 Bob 'locked.jpg' 1000 'locked'
+    $stranger = Add-Asset 5 Eve 'other.jpg'
+
+    $output = Invoke-Sync
+    Assert-True ($output.Contains('To upload: 3 files')) "Dry run counts new files: $output"
+    Assert-Equal '0,0' "$($Sp.Uploads),$($Sp.Writes)" 'Dry run writes nothing'
+    Assert-True ($output -match "1 assets in Immich's locked folder are NOT") 'Locked assets are reported'
+    Assert-True ($output -match "1 assets are NOT backed up: their owner 'Eve'") 'Unlisted owners are reported'
+
+    $output = Invoke-Sync @{ Apply = $true; Limit = 1 }
+    Assert-Equal 1 $Sp.Uploads "Limit is respected: $output"
+
+    $output = Invoke-Sync @{ Apply = $true }
+    Assert-True ($output -match '2 succeeded, 0 failed') "First full run: $output"
+    Assert-Equal '20971520,20971520,5242880' (($Sp.Chunks | Where-Object { $_ -gt 1000 }) -join ',') 'Large files go in pieces'
+    Assert-Equal "2030/05/$odd.jpg" (Find-File 'Lib A' { $_.Fields.ImmichAssetId -ceq $odd }).Path 'Odd names are archived by ID'
+    Assert-Equal $global:Immich[$odd].fileName (Get-Stored $odd).OriginalFileName 'The original name is kept'
+    Assert-Equal 'Nowhere' (Get-Stored $plain).GeoCity 'Details are stored'
+    Assert-True ($null -eq (Get-Stored $locked) -and $null -eq (Get-Stored $stranger)) 'Locked and unlisted assets are not archived'
+
+    $output = Invoke-Sync @{ Apply = $true }
+    Assert-Equal '0,0,0' "$($Sp.Uploads),$($Sp.Downloads),$($Sp.Writes)" "A second run does nothing: $output"
+
+    $global:Immich[$plain].favorite = $true
+    $global:Immich[$odd].albums = @(@{ albumId = 'x'; albumName = 'Holiday' })
+    $output = Invoke-Sync @{ Apply = $true }
+    Assert-True ($output -match '2 succeeded, 0 failed') "Changed details are refreshed: $output"
+    Assert-Equal '0,0' "$($Sp.Uploads),$($Sp.Downloads)" 'Changed details move no files'
+    Assert-Equal 'Holiday' (Get-Stored $odd).AlbumNames 'The album is stored'
+    Assert-True ((Get-Stored $plain).ImmichAssetJson.Contains('"isFavorite":true')) 'The favourite is stored'
+
+    # Interrupted right after the upload, or before the metadata is confirmed.
+    foreach ($moment in 'stamp', 'confirm') {
+        $late = Add-Asset ($moment.Length + 1) Ann "late-$moment.jpg"
+        $Sp.Fail = $moment
+        $output = Invoke-Sync @{ Apply = $true }
+        Assert-True ($output -match '1 assets failed') "The interruption is reported ($moment): $output"
+        $output = Invoke-Sync @{ Apply = $true }
+        Assert-Equal 0 $Sp.Uploads "An interrupted asset is not uploaded twice ($moment)"
+        Assert-Equal 'verified' (Get-Stored $late).ArchiveStatus "An interrupted asset is completed ($moment): $output"
+    }
+
+    # A file deleted from SharePoint is put back.
+    $gone = Find-File 'Lib A' { $_.Fields.ImmichAssetId -ceq $late }
+    $null = $Sp.Lists['Lib A'].Remove($gone)
+    $output = Invoke-Sync @{ Apply = $true }
+    Assert-Equal 1 $Sp.Uploads "A missing file is restored: $output"
+
+    # One conflict must not hold up the others, nor be overwritten.
+    $archived = (Get-Stored $plain).OriginalSha256
+    [IO.File]::WriteAllBytes($global:Immich[$plain].path, [byte[]](1, 2, 3)); $global:Immich[$plain].sha1 = 'changed'
+    $next = Add-Asset 9 Bob 'next.jpg'
+    $output = Invoke-Sync @{ Apply = $true }
+    Assert-True ($output -match 'conflict: the original in Immich has changed' -and $output -match '1 succeeded, 0 failed, 1 conflicts') "Conflicts are isolated: $output"
+    Assert-Equal $archived (Get-Stored $plain).OriginalSha256 'A conflict is left alone'
+    $null = $global:Immich.Remove($plain)
+
+    # A photo removed from Immich stays archived.
+    $output = Invoke-Sync @{ Apply = $true }
+    Assert-True (Find-File 'Lib A' { $_.Fields.ImmichAssetId -ceq $plain }) 'Archived files are never deleted'
+
+    # Metadata too large for SharePoint does not keep a video out.
+    $noise = [byte[]]::new(400000); [Random]::new(1).NextBytes($noise)
+    Set-Content (Join-Path $root 'huge') "[{`"QuickTime:Track`":`"$([Convert]::ToBase64String($noise))`"}]"
+    $big = Add-Asset 10 Bob 'gps.mp4'
+    $output = Invoke-Sync @{ Apply = $true }
+    Assert-True ($output -match '1 succeeded, 0 failed') "Oversized metadata: $output"
+    Assert-True ((Get-Stored $big).ExporterDiagnosticsJson.Contains('"timedTagsOmitted":true')) 'Omitted tags are recorded'
+    Remove-Item (Join-Path $root 'huge')
+
+    $output = Invoke-Sync @{ Audit = $true }
+    Assert-True ($output -match '6 succeeded, 0 failed') "Audit passes: $output"
+    Assert-Equal 0 $Sp.Writes 'Audit writes nothing'
+    (Find-File 'Lib B' { $_.Fields.ImmichAssetId -ceq $next }).Bytes[0] = (Find-File 'Lib B' { $_.Fields.ImmichAssetId -ceq $next }).Bytes[0] -bxor 1
+    $output = Invoke-Sync @{ Audit = $true }
+    Assert-True ($output -match 'THREW: 1 assets failed') "Audit finds a damaged file: $output"
+
+    # Dropped connection part-way through a large upload.
+    . (Join-Path $repository 'sync/Sync.ps1')
+    $script:RetryDelaySeconds = 0
+    $Sp.Sessions['https://upload.invalid/x'] = @{ Library = 'Lib A'; Path = 'x'; Data = [IO.MemoryStream]::new() }
+    $Sp.FailChunk = 2
+    $null = Send-FileInChunks 'https://upload.invalid/x' $global:Immich[$video].path
+    $same = [Linq.Enumerable]::SequenceEqual([byte[]][IO.File]::ReadAllBytes($global:Immich[$video].path), [byte[]]$Sp.Sessions['https://upload.invalid/x'].Data.ToArray())
+    Assert-True $same 'An upload resumes after errors with the right bytes'
+
+    $reduced = Get-PackedMetadata ([ordered]@{ EmbeddedExifToolJson = [Convert]::ToBase64String($noise); ImmichAssetJson = '{}' })
+    Assert-True $reduced.Payloads.EmbeddedExifToolJson.Contains('omitted') 'Metadata that still does not fit gives way'
+    Assert-Equal '2030-06-30 23:30' (Get-DateTaken ([pscustomobject]@{}) ([pscustomobject]@{ 'ExifIFD:DateTimeOriginal' = '2030:06:30 23:30:00+02:00' })).Clock.ToString('yyyy-MM-dd HH:mm') 'A zone suffix does not shift the clock'
+
+    Write-Host "PASS: $script:passed checks."
+}
+finally { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue }
