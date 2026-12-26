@@ -57,6 +57,14 @@ function Write-JsonLines([object[]]$Rows, [string]$Path) {
     $Rows | ForEach-Object { ConvertTo-Json $_ -Compress -Depth 10 } | Set-Content -LiteralPath $Path -Encoding utf8NoBOM
 }
 
+function Save-Progress([string]$State) {
+    # Shown by Show-Backup.ps1. What earlier runs archived counts as done.
+    $script:Progress.State = $State
+    $script:Progress.Updated = [datetime]::UtcNow.ToString('o')
+    ConvertTo-Json $script:Progress | Set-Content -LiteralPath "$progressFile.new"
+    Move-Item -LiteralPath "$progressFile.new" -Destination $progressFile -Force
+}
+
 function Read-JsonLines([string]$Path) {
     foreach ($line in [IO.File]::ReadLines($Path)) { if ($line) { $line | ConvertFrom-Json } }
 }
@@ -76,8 +84,12 @@ $work = Join-Path $root "run-$([datetime]::UtcNow.ToString('yyyyMMddTHHmmssZ'))-
 $null = New-Item -ItemType Directory -Path $work
 & chmod 700 -- $root $work
 
+$progressFile = Join-Path $root "progress-$Part-of-$Parts.json"
+$script:Progress = [ordered]@{ State = ''; Updated = ''; Total = 0; Done = 0; Failed = 0; Conflicts = 0; SecondsLeft = $null }
 $failed = 0
+$outcome = 'stopped'
 try {
+    if ($Apply -or $Audit) { Save-Progress 'starting' }
     # 1. Compare Immich with SharePoint.
     Write-Host 'Reading the list of assets from Immich...'
     $listing = Join-Path $work 'assets.jsonl'
@@ -130,6 +142,13 @@ try {
     $report = Join-Path $root "$(Split-Path $work -Leaf).log"
     $done = 0
     $consecutive = 0
+    $before = if ($Apply) { @($plans | Where-Object State -CEQ 'Unchanged').Count } else { 0 }
+    $script:Progress.Total = $before + $queue.Count
+    $script:Progress.Done = $before
+    $script:Progress.Conflicts = $conflicts.Count
+    Save-Progress 'running'
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $shown = [Diagnostics.Stopwatch]::StartNew()
     for ($start = 0; $start -lt $queue.Count; $start += 25) {
         $batch = @($queue | Select-Object -Skip $start -First 25)
         $request = Join-Path $work 'inspect.jsonl'
@@ -172,10 +191,22 @@ try {
                 Add-Content -LiteralPath $report -Value "$id FAILED $($plan.State) $($problem.Script):$($problem.Line) $($problem.Message)"
                 if ($consecutive -ge $StopAfterFailures) { throw "Stopped after $consecutive failures in a row. The next run continues from here." }
             }
+            $handled = $done + $failed
+            $script:Progress.Done = $before + $done
+            $script:Progress.Failed = $failed
+            $script:Progress.SecondsLeft = [long]($clock.Elapsed.TotalSeconds / $handled * ($queue.Count - $handled))
+            Save-Progress 'running'
+            if ($shown.Elapsed.TotalSeconds -ge 60 -or $handled -eq $queue.Count) {
+                Write-Host ('{0:HH:mm}  {1:N0} of {2:N0} done, {3} failed' -f [datetime]::Now, $script:Progress.Done, $script:Progress.Total, $failed)
+                $shown.Restart()
+            }
         }
-        Write-Host "$($done + $failed) of $($queue.Count)"
     }
+    $outcome = 'finished'
     Write-Host "`nFinished: $done succeeded, $failed failed, $($conflicts.Count) conflicts."
 }
-finally { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }
+finally {
+    if ($Apply -or $Audit) { Save-Progress $outcome }
+    Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+}
 if ($failed) { throw "$failed assets failed. They will be tried again on the next run." }

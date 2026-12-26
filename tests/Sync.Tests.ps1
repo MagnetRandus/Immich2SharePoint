@@ -200,6 +200,14 @@ try {
 
     $output = Invoke-Sync
     Assert-True ($output.Contains('To upload: 3 files')) "Dry run counts new files: $output"
+    $file = Join-Path $root 'settings.json'
+    $remote = Get-Content $file -Raw
+    $local = $remote | ConvertFrom-Json; $local.immich.PSObject.Properties.Remove('sshTarget'); $local | ConvertTo-Json -Depth 5 | Set-Content $file
+    Rename-Item (Join-Path $bin 'ssh') 'no-ssh'
+    $output = Invoke-Sync
+    Assert-True ($output.Contains('To upload: 3 files')) "Immich on the same computer needs no SSH: $output"
+    Rename-Item (Join-Path $bin 'no-ssh') 'ssh'
+    Set-Content $file $remote
     Assert-Equal '0,0' "$($Sp.Uploads),$($Sp.Writes)" 'Dry run writes nothing'
     Assert-True ($output -match "1 assets in Immich's locked folder are NOT") 'Locked assets are reported'
     Assert-True ($output -match "1 assets are NOT backed up: their owner 'Eve'") 'Unlisted owners are reported'
@@ -308,6 +316,13 @@ try {
     . (Join-Path $repository 'sync/Sync.ps1')
     $long = "https://sp.invalid/$('x' * 120)/2030/05/a.jpg"
     Assert-Equal $long (Get-ViewerUrl $long) 'A viewer link that is too long becomes a plain link'
+
+    # The progress screen adds up the parts.
+    foreach ($n in 1, 2) { @{ State = 'finished'; Updated = [datetime]::UtcNow.ToString('o'); Total = 1000; Done = 1000 - $n; Failed = $n; Conflicts = 0; SecondsLeft = 0 } | ConvertTo-Json | Set-Content (Join-Path $root "work/progress-$n-of-2.json") }
+    $screen = & (Join-Path $repository 'sync/Show-Backup.ps1') -Parts 2 -SettingsPath (Join-Path $root 'settings.json') -Once 6>&1 | Out-String
+    Assert-True ($screen -match 'TOTAL  1,997 of 2,000 done \(99\.\d%\)   3 to go   3 failed' -and $screen -match 'some photos failed') "The progress of all parts is added up: $screen"
+    $saved = Get-Content (Join-Path $root 'work/progress-1-of-1.json') -Raw | ConvertFrom-Json
+    Assert-Equal 'finished,1' "$($saved.State),$($saved.Failed)" 'A run records its progress'
 
     # A busy year is split so that no view exceeds its capacity.
     $busy = foreach ($month in 1..12) { foreach ($n in 1..900) { [pscustomobject]@{ month = '2031-{0:00}' -f $month; favorite = $false; type = 'IMAGE'; visibility = 'timeline' } } }

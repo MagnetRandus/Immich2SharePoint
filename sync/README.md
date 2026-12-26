@@ -21,14 +21,16 @@ locked and unlisted ones.
 ## Setting up
 
 The libraries and the metadata list must already exist. The computer running
-this needs PowerShell 7.4 or later, PnP.PowerShell 3.4.1, Python 3.11 or later,
-and SSH access to the Immich host. The SSH user must be able to run `docker` and
-`python3` there.
+this needs PowerShell 7.4 or later, PnP.PowerShell 3.4.1 and Python 3.11 or later,
+plus tmux for `backup.sh`. It can be the Immich host itself or another computer
+with SSH access to it. On the Immich host, the user must be able to run `docker`
+and `python3`.
 
 Copy `settings.example.json` to `settings.local.json`, which Git ignores, and
 fill it in. `name` must match the person's name in Immich exactly. `sshTarget` is
-a host alias from your SSH configuration, or user and host. No Immich API keys
-are needed: the details come from Immich's database over the same SSH connection.
+a host alias from your SSH configuration, or user and host. Leave `sshTarget`
+out when running on the Immich host itself. No Immich API keys are needed: the
+details come straight from Immich's database.
 
 Then add the filter columns and thumbnail views to the libraries. Without
 `-Apply` it only reports what is missing:
@@ -53,7 +55,23 @@ year is split into months. To find one person or album across all years of such
 a library, use SharePoint's search box. Run `Add-PhotoFilters.ps1` again each
 January to add the new year.
 
-## Running
+## Running the full backup
+
+```bash
+./sync/backup.sh          # start or continue, or return to a running backup
+./sync/backup.sh check    # show what is still to do; changes nothing
+./sync/backup.sh audit    # download everything again and compare it
+./sync/backup.sh stop     # stop; the next start continues from there
+```
+
+It works in four parts inside tmux, or as many as `BACKUP_PARTS` says. The top pane shows the total done, to go
+and failed, and when it should be ready. Press Ctrl+B and then D to leave it
+running in the background; `backup.sh` brings you back. If there is no saved
+SharePoint sign-in, it shows a code to enter in a browser before it starts.
+Failed photos are tried again, and after a restart of the computer the same
+command continues. Each run writes a `.log` file in the work directory.
+
+## Running parts of it by hand
 
 Without `-Apply`, a run writes nothing to SharePoint. It reports what it would
 do and how much it would upload.

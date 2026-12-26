@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only access to Immich over SSH: list assets, inspect originals, fetch bytes.
+"""Read-only access to Immich, on this computer or over SSH: list assets, inspect originals, fetch bytes.
 
 Nothing is written on the Immich host. Originals are read through the Immich
 server container, so any path Immich itself can read works, whatever
@@ -163,14 +163,15 @@ class SourceError(RuntimeError):
 class Immich:
     def __init__(self, settings: dict):
         immich = settings["immich"]
-        self.target = immich["sshTarget"]
+        self.target = immich.get("sshTarget")  # none: Immich runs on this computer
         self.server = immich.get("serverContainer", "immich_server")
         self.database = immich.get("databaseContainer", "immich_postgres")
 
-    def _ssh(self, command: list[str], what: str, stdin: bytes = b"", stdout=subprocess.PIPE) -> bytes:
-        # ssh passes one string to the remote shell, so quote every argument.
-        result = subprocess.run(["ssh", self.target, shlex.join(command)],
-                                input=stdin, stdout=stdout, stderr=subprocess.PIPE)
+    def _run(self, command: list[str], what: str, stdin: bytes = b"", stdout=subprocess.PIPE) -> bytes:
+        if self.target:
+            # ssh passes one string to the remote shell, so quote every argument.
+            command = ["ssh", self.target, shlex.join(command)]
+        result = subprocess.run(command, input=stdin, stdout=stdout, stderr=subprocess.PIPE)
         if result.returncode:
             raise SourceError(f"{what} failed with exit code {result.returncode}")
         return result.stdout or b""
@@ -179,7 +180,7 @@ class Immich:
         psql = ('export PGOPTIONS="-c default_transaction_read_only=on -c TimeZone=UTC"; '
                 'exec psql -X -q -v ON_ERROR_STOP=1 -t -A '
                 '-U "${POSTGRES_USER:-postgres}" -d "${POSTGRES_DB:-immich}"')
-        output = self._ssh(["docker", "exec", "-i", self.database, "sh", "-c", psql],
+        output = self._run(["docker", "exec", "-i", self.database, "sh", "-c", psql],
                            "Immich database query", sql.encode("utf-8"))
         return [line for line in output.decode("utf-8").split("\n") if line.strip()]
 
@@ -193,7 +194,7 @@ class Immich:
     def inspect(self, assets: list[dict]) -> list[dict]:
         job = {"container": self.server, "maxEncodedExif": MAX_ENCODED_EXIF,
                "assets": [{"id": a["id"], "path": a["path"]} for a in assets]}
-        output = self._ssh(["python3", "-c", INSPECT_PROGRAM], "Inspecting originals",
+        output = self._run(["python3", "-c", INSPECT_PROGRAM], "Inspecting originals",
                            json.dumps(job).encode("utf-8"))
         results = [json.loads(line) for line in output.decode("utf-8").split("\n") if line]
         details = self._details([a["id"] for a in assets])
@@ -222,7 +223,7 @@ class Immich:
         if not path.startswith("/"):
             raise SourceError("source path is not absolute")
         with destination.open("xb") as handle:
-            self._ssh(["docker", "exec", self.server, "cat", path], "Reading the original", stdout=handle)
+            self._run(["docker", "exec", self.server, "cat", path], "Reading the original", stdout=handle)
 
 
 def fingerprint(asset: dict) -> str:

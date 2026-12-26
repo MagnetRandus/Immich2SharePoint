@@ -5,6 +5,8 @@
     "databaseContainer": "immich_postgres"
   },
   "sharepoint": {
+    "siteUrl": "ADDRESS-OF-YOUR-SHAREPOINT-SITE",
+    "clientId": "ID-OF-YOUR-ENTRA-APP",
     "metadataList": "Photo Metadata List"
   },
   "owners": [
