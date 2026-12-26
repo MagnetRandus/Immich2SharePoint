@@ -241,6 +241,17 @@ function Get-PackedMetadata([Collections.IDictionary]$Payloads) {
     [pscustomobject]@{ Packed = ConvertTo-Immich2SPFieldValues $reduced; Payloads = $reduced }
 }
 
+function Get-ViewerUrl([string]$FileUrl) {
+    # Opens the photo in SharePoint's viewer, with the rest of its month folder
+    # to page through. A link column holds at most 255 characters.
+    if ($FileUrl -notmatch '^(https://[^/]+)(/.+)(/\d{4}/\d\d)/[^/]+$') { return $FileUrl }
+    $site, $library, $folder = $Matches[1..3]
+    $path = [uri]::EscapeDataString([uri]::UnescapeDataString($FileUrl.Substring($site.Length)))
+    $parent = [uri]::EscapeDataString([uri]::UnescapeDataString($library + $folder))
+    $url = "$site$library/Forms/AllItems.aspx?id=$path&parent=$parent"
+    if ($url.Length -le 255) { $url } else { $FileUrl }
+}
+
 function Get-MetadataValues {
     param([object]$Plan, [object]$Facts, [object]$Embedded, [object]$Date, [datetime]$Utc, [object]$Document, [object]$Packed)
     $asset = $Plan.Asset
@@ -256,7 +267,7 @@ function Get-MetadataValues {
         PhotoLibraryName = $Plan.Library; PhotoLibraryItemId = $Document.ItemId
         PhotoUniqueId = $Document.UniqueId
         # PnP takes a link as "address, text". A comma in the address would end it early.
-        PhotosLibraryUrl = "$($Document.Url.Replace(',', '%2C')), View"
+        PhotosLibraryUrl = "$((Get-ViewerUrl $Document.Url).Replace(',', '%2C')), View"
         AlbumNames = @($asset.albums | ForEach-Object { $_.albumName }) -join '; '
         LastSyncedAt = [datetime]::UtcNow.ToString('o')
     }

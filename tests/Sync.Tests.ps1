@@ -116,7 +116,8 @@ function global:Invoke-RestMethod {
         }
         '^drives/([^/]+)/items/(\d+)\?' {
             $library, $id = $Matches[1], $Matches[2]
-            return [pscustomobject]@{ size = (Find-File $library { $_.Fields.ID -eq $id }).Bytes.Length; webUrl = "https://sp.invalid/$id"; sharepointIds = [pscustomobject]@{ listItemId = $id; listItemUniqueId = "unique-$id" } }
+            $file = Find-File $library { $_.Fields.ID -eq $id }
+            return [pscustomobject]@{ size = $file.Bytes.Length; webUrl = "https://sp.invalid/sites/test/$([uri]::EscapeDataString($library))/$($file.Path)"; sharepointIds = [pscustomobject]@{ listItemId = $id; listItemUniqueId = "unique-$id" } }
         }
     }
     throw "Unexpected request: $Method $path"
@@ -222,7 +223,9 @@ try {
     Assert-Equal '20971520,20971520,5242880' (($Sp.Chunks | Where-Object { $_ -gt 1000 }) -join ',') 'Large files go in pieces'
     Assert-Equal "2030/05/$odd.jpg" (Find-File 'Lib A' { $_.Fields.ImmichAssetId -ceq $odd }).Path 'Odd names are archived by ID'
     Assert-Equal $global:Immich[$odd].fileName (Get-Stored $odd).OriginalFileName 'The original name is kept'
-    Assert-Equal 'View' (Get-Stored $odd).PhotosLibraryUrl.Description 'The link to the photo reads View'
+    $link = (Get-Stored $odd).PhotosLibraryUrl
+    Assert-Equal 'View' $link.Description 'The link to the photo reads View'
+    Assert-True ($link.Url -cmatch '^https://sp\.invalid/sites/test/Lib%20A/Forms/AllItems\.aspx\?id=%2Fsites%2Ftest%2FLib%20A%2F(\d{4}%2F\d\d)%2F[^&]+&parent=%2Fsites%2Ftest%2FLib%20A%2F\1$') "The link opens the viewer: $($link.Url)"
     Assert-Equal 'Nowhere,40,30,é "quoted"' ((Get-Stored $plain)['GeoCity', 'Width', 'Height', 'ImmichDescription'] -join ',') 'Details are stored'
     Assert-Equal '23:30' (Get-Stored $plain).DateTimeOriginal.ToString('HH:mm') 'The capture time keeps its clock reading'
     Assert-True ($null -eq (Get-Stored $locked) -and $null -eq (Get-Stored $stranger)) 'Locked and unlisted assets are not archived'
@@ -303,6 +306,9 @@ try {
     Assert-True ($output -match 'THREW: 1 assets failed') "Audit finds a damaged file: $output"
 
     . (Join-Path $repository 'sync/Sync.ps1')
+    $long = "https://sp.invalid/$('x' * 120)/2030/05/a.jpg"
+    Assert-Equal $long (Get-ViewerUrl $long) 'A viewer link that is too long becomes a plain link'
+
     # A busy year is split so that no view exceeds its capacity.
     $busy = foreach ($month in 1..12) { foreach ($n in 1..900) { [pscustomobject]@{ month = '2031-{0:00}' -f $month; favorite = $false; type = 'IMAGE'; visibility = 'timeline' } } }
     Assert-Equal '2031 Sep-Dec,2031 May-Aug,2031 Jan-Apr,Favorites,Videos' (@(Get-ViewPlan $busy).Title -join ',') 'Busy years are split'
