@@ -1,8 +1,7 @@
 # Immich2SharePoint
 
 A read-only Immich source exporter for archiving original media and its metadata
-in SharePoint Online. The project is in its initial development phase and does
-not yet connect to either service.
+in SharePoint Online. [`sync/`](sync/README.md) does the archiving.
 
 ## Local development configuration
 
@@ -38,10 +37,11 @@ It reports missing or invalid setting names without including their values.
 
 ## Tests
 
-The test suite uses only invented data and the Python standard library:
+The tests use only invented data and need no network access:
 
 ~~~sh
 python3 -m unittest discover -s tests
+pwsh tests/Sync.Tests.ps1
 python3 scripts/security_scan.py --tracked
 ~~~
 
