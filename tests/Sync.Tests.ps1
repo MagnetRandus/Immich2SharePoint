@@ -39,6 +39,7 @@ function global:Set-Fields($Item, $Values) {
     foreach ($k in $Values.Keys) {
         $value = $Values[$k]
         if ($k -in 'DateTaken', 'DateTimeOriginal') { $value = [datetime]::Parse($value).ToUniversalTime() }
+        if ($k -eq 'PhotosLibraryUrl') { $url, $text = $value -split ', ', 2; $value = [pscustomobject]@{ Url = $url; Description = $text ?? $url } }
         $Item.Fields[$k] = $value
     }
 }
@@ -221,6 +222,7 @@ try {
     Assert-Equal '20971520,20971520,5242880' (($Sp.Chunks | Where-Object { $_ -gt 1000 }) -join ',') 'Large files go in pieces'
     Assert-Equal "2030/05/$odd.jpg" (Find-File 'Lib A' { $_.Fields.ImmichAssetId -ceq $odd }).Path 'Odd names are archived by ID'
     Assert-Equal $global:Immich[$odd].fileName (Get-Stored $odd).OriginalFileName 'The original name is kept'
+    Assert-Equal 'View' (Get-Stored $odd).PhotosLibraryUrl.Description 'The link to the photo reads View'
     Assert-Equal 'Nowhere,40,30,é "quoted"' ((Get-Stored $plain)['GeoCity', 'Width', 'Height', 'ImmichDescription'] -join ',') 'Details are stored'
     Assert-Equal '23:30' (Get-Stored $plain).DateTimeOriginal.ToString('HH:mm') 'The capture time keeps its clock reading'
     Assert-True ($null -eq (Get-Stored $locked) -and $null -eq (Get-Stored $stranger)) 'Locked and unlisted assets are not archived'

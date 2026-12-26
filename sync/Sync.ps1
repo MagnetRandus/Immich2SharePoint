@@ -254,7 +254,9 @@ function Get-MetadataValues {
         ImmichSha1 = [string]$asset.sha1; MediaType = [string]$asset.type
         DateTimeOriginal = $Utc.ToString('o'); DateTimeOriginalRaw = $Date.Raw
         PhotoLibraryName = $Plan.Library; PhotoLibraryItemId = $Document.ItemId
-        PhotoUniqueId = $Document.UniqueId; PhotosLibraryUrl = $Document.Url
+        PhotoUniqueId = $Document.UniqueId
+        # PnP takes a link as "address, text". A comma in the address would end it early.
+        PhotosLibraryUrl = "$($Document.Url.Replace(',', '%2C')), View"
         AlbumNames = @($asset.albums | ForEach-Object { $_.albumName }) -join '; '
         LastSyncedAt = [datetime]::UtcNow.ToString('o')
     }
@@ -281,6 +283,8 @@ function Assert-StoredMetadata([object]$Item, [Collections.IDictionary]$Values, 
     foreach ($name in 'ImmichAssetId', 'OriginalSha256', 'PhotoLibraryName', 'PhotoLibraryItemId', 'PhotoUniqueId') {
         if ([string]$stored[$name] -cne [string]$Values[$name]) { throw "Stored metadata does not match for $name." }
     }
+    $link = $stored['PhotosLibraryUrl']
+    if ("$(Get-Optional $link 'Url'), $(Get-Optional $link 'Description')" -cne $Values['PhotosLibraryUrl']) { throw 'The link to the photo was not stored correctly.' }
     Assert-StoredDate $stored['DateTimeOriginal'] $Utc
     $fields = @{}
     foreach ($name in @($script:MetadataFields) + @($script:OverflowFields) + 'MetadataPayloadManifest') {

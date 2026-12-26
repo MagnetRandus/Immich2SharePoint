@@ -24,7 +24,7 @@ from pathlib import Path
 
 # Changing this refreshes the stored metadata of every asset on the next run.
 # It never causes an original to be uploaded again.
-FINGERPRINT_VERSION = "2"
+FINGERPRINT_VERSION = "3"
 
 # Compressed ExifTool output above this size is extracted again without the
 # timed tags embedded in video streams, which can run to several megabytes.
