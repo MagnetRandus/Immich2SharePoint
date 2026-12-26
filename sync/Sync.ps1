@@ -46,7 +46,7 @@ function Set-ListItemColumns([string]$List, [int]$ItemId, [Collections.IDictiona
             return
         }
         catch {
-            if ($attempt -ge 6 -or $_.Exception.Message -notmatch 'version conflict|save conflict') { throw }
+            if ($attempt -ge 6 -or $_.Exception.Message -notmatch 'version conflict|save conflict|has been modified by') { throw }
             Start-Sleep -Seconds ($script:RetryDelaySeconds * $attempt)
         }
     }

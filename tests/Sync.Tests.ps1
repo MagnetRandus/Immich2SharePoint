@@ -47,7 +47,7 @@ function global:Set-PnPListItem {
     [CmdletBinding()]param($List, $Identity, $Values, $UpdateType, $Connection)
     if ($UpdateType -ne 'SystemUpdate') { throw 'Update would add a version.' }
     $Sp.Writes++
-    if ($Sp.Busy -gt 0) { $Sp.Busy--; throw 'Version conflict.' }
+    if ($Sp.Busy -gt 0) { $Sp.Busy--; throw ($Sp.Busy % 2 ? 'Version conflict.' : 'The file x has been modified by y on z.') }
     if (($Sp.Fail -ceq 'confirm' -and $Values['ArchiveStatus'] -ceq 'verified') -or ($Sp.Fail -ceq 'stamp' -and $Values.Contains('PhotoYear'))) { $Sp.Fail = $null; throw 'synthetic interruption' }
     $item = $Sp.Lists[$List] | Where-Object { $_.Fields['ID'] -eq $Identity }
     Set-Fields $item $Values
