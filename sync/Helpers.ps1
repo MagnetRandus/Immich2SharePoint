@@ -1,5 +1,9 @@
 # Verified downloads and error messages that never reveal tokens, URLs or paths.
 
+# PowerShell waits for ever by default, so a dropped network would freeze a run.
+# The first limit covers the wait for an answer, the second a pause during it.
+$script:Timeouts = @{ ConnectionTimeoutSeconds = 300; OperationTimeoutSeconds = 120 }
+
 function Save-Immich2SPGraphDriveItemContent {
     [CmdletBinding()]
     param(
@@ -14,7 +18,7 @@ function Save-Immich2SPGraphDriveItemContent {
         throw 'Cannot download a drive item without drive and item IDs.'
     }
     $uri = "$($GraphBaseUri.TrimEnd('/'))/drives/$([uri]::EscapeDataString($DriveId))/items/$([uri]::EscapeDataString($DriveItemId))/content"
-    Invoke-WebRequest -Method Get -Uri $uri -Headers $Headers -OutFile $OutFile -ErrorAction Stop | Out-Null
+    Invoke-WebRequest -Method Get -Uri $uri -Headers $Headers -OutFile $OutFile @script:Timeouts -ErrorAction Stop | Out-Null
 }
 
 function Assert-Immich2SPFileSha256 {

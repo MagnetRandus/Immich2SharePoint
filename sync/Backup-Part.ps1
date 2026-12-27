@@ -28,8 +28,8 @@ $options = @{ SettingsPath = $SettingsPath; Part = $Part; Parts = $Parts }
 if ($Mode -ceq 'Run') { $options.Apply = $true }
 if ($Mode -ceq 'Audit') { $options.Audit = $true }
 
-# A dropped connection or a failed photo is tried again with a new sign-in. After
-# three short attempts in a row it needs a person.
+# A dropped connection or a failed photo is tried again with a new sign-in. The
+# waits grow to half an hour, so an outage of about an hour needs no one.
 $attempt = 0
 while ($true) {
     $clock = [Diagnostics.Stopwatch]::StartNew()
@@ -41,11 +41,12 @@ while ($true) {
         Write-Warning $_.Exception.Message
         if ($Mode -cne 'Run') { exit 1 }
         $attempt = if ($clock.Elapsed.TotalMinutes -ge 30) { 1 } else { $attempt + 1 }
-        if ($attempt -ge 3) {
+        if ($attempt -ge 6) {
             Write-Warning 'Giving up for now. Run backup.sh again to continue; the reasons are in the .log files in the work directory.'
             exit 1
         }
-        Write-Host 'Trying again in two minutes...'
-        Start-Sleep -Seconds 120
+        $minutes = [math]::Pow(2, $attempt)
+        Write-Host "Trying again in $minutes minutes..."
+        Start-Sleep -Seconds (60 * $minutes)
     }
 }

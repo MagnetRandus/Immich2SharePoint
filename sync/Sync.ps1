@@ -20,6 +20,14 @@ function Get-GraphHeaders([object]$Connection) {
 
 $script:AlteredFile = 'The archived file differs from the original in Immich.'
 
+function Test-ConnectionProblem([Exception]$Exception) {
+    for ($e = $Exception; $e; $e = $e.InnerException) {
+        if ($e -is [Net.Http.HttpRequestException] -or $e -is [TimeoutException] -or $e -is [Threading.Tasks.TaskCanceledException] -or
+            $e -is [Net.Sockets.SocketException] -or $e -is [Net.Http.HttpIOException]) { return $true }
+    }
+    $false
+}
+
 function Invoke-WithRetry([scriptblock]$Action, [int]$Attempts = 5) {
     for ($attempt = 1; ; $attempt++) {
         try { return & $Action }
@@ -27,7 +35,7 @@ function Invoke-WithRetry([scriptblock]$Action, [int]$Attempts = 5) {
             $response = $_.Exception.PSObject.Properties['Response']
             $status = if ($response -and $response.Value) { [int]$response.Value.StatusCode } else { 0 }
             $transient = $status -in 408, 429, 500, 502, 503, 504 -or
-                ($status -eq 0 -and $_.Exception -is [Net.Http.HttpRequestException])
+                ($status -eq 0 -and (Test-ConnectionProblem $_.Exception))
             if (-not $transient -or $attempt -ge $Attempts) { throw }
             $delay = $script:RetryDelaySeconds * [math]::Pow(2, $attempt - 1)
             try {
@@ -61,7 +69,7 @@ function Invoke-Graph {
         $request.Body = ConvertTo-Json $Body -Compress -Depth 20
         $request.ContentType = 'application/json; charset=utf-8'
     }
-    try { Invoke-WithRetry { Invoke-RestMethod @request -Headers (Get-GraphHeaders $Connection) } }
+    try { Invoke-WithRetry { Invoke-RestMethod @request @script:Timeouts -Headers (Get-GraphHeaders $Connection) } }
     catch {
         $detail = Get-Immich2SPGraphErrorDetail -ErrorRecord $_ -Operation $Operation -Method $Method -Uri $request.Uri
         if ($AllowNotFound -and $detail.StatusCode -eq 404) { return $null }
@@ -84,7 +92,7 @@ function Send-FileInChunks([string]$UploadUrl, [string]$File) {
             $range = "bytes $position-$($position + $buffer.Length - 1)/$total"
             try {
                 $result = Invoke-RestMethod -Method Put -Uri $UploadUrl -Body $buffer -Headers @{ 'Content-Range' = $range } `
-                    -ContentType 'application/octet-stream' -ErrorAction Stop
+                    -ContentType 'application/octet-stream' @script:Timeouts -ErrorAction Stop
                 $position += $buffer.Length
                 $failures = 0
                 if ($position -ge $total) { return $result }
@@ -97,7 +105,7 @@ function Send-FileInChunks([string]$UploadUrl, [string]$File) {
                 }
                 Start-Sleep -Seconds ($script:RetryDelaySeconds * [math]::Pow(2, $failures - 1))
                 # Ask where to resume: the failed piece may have arrived after all.
-                try { $status = Invoke-RestMethod -Method Get -Uri $UploadUrl -ErrorAction Stop }
+                try { $status = Invoke-WithRetry { Invoke-RestMethod -Method Get -Uri $UploadUrl @script:Timeouts -ErrorAction Stop } }
                 catch { throw [InvalidOperationException]::new('The upload session ended before the file was complete.', $_.Exception) }
                 $next = @($status.nextExpectedRanges)[0]
                 if ($next) { $position = [long]($next -split '-')[0] }

@@ -15,7 +15,7 @@ function Assert-Equal($Expected, $Actual, [string]$Message) {
 function Assert-True($Value, [string]$Message) { Assert-Equal $true ([bool]$Value) $Message }
 
 # --- Fake SharePoint -----------------------------------------------------
-$global:Sp = @{ Lists = @{}; Folders = @{}; Sessions = @{}; NextId = 1; Uploads = 0; Downloads = 0; Writes = 0; Chunks = @(); FailChunk = 0; Fail = $null; Busy = 0; Rewrites = $false; ParserDisabled = @{}; Columns = @{}; Views = @{} }
+$global:Sp = @{ Lists = @{}; Folders = @{}; Sessions = @{}; NextId = 1; Uploads = 0; Downloads = 0; Writes = 0; Chunks = @(); FailChunk = 0; Fail = $null; Busy = 0; Rewrites = $false; Hang = 0; HangDownload = 0; ParserDisabled = @{}; Columns = @{}; Views = @{} }
 function global:Reset-Counters { $Sp.Uploads = 0; $Sp.Downloads = 0; $Sp.Writes = 0; $Sp.Chunks = @() }
 foreach ($name in 'Lib A', 'Lib B', 'Photo Metadata List') { $Sp.Lists[$name] = [Collections.Generic.List[object]]::new() }
 function global:Copy-Fields($Fields) { $copy = [Collections.Generic.Dictionary[string, object]]::new(); foreach ($k in $Fields.Keys) { $copy[$k] = $Fields[$k] }; $copy }
@@ -75,7 +75,9 @@ function global:New-HttpFailure([int]$Status) {
 }
 function global:Find-File([string]$Library, [scriptblock]$Match) { $Sp.Lists[$Library] | Where-Object $Match }
 function global:Invoke-RestMethod {
-    [CmdletBinding()]param($Method, $Uri, $Headers, $Body, $ContentType)
+    [CmdletBinding()]param($Method, $Uri, $Headers, $Body, $ContentType, $ConnectionTimeoutSeconds, $OperationTimeoutSeconds)
+    if (-not $ConnectionTimeoutSeconds -or -not $OperationTimeoutSeconds) { throw 'A request without a time limit can hang.' }
+    if ($Sp.Hang -gt 0) { $Sp.Hang--; throw [Threading.Tasks.TaskCanceledException]::new('timed out', [TimeoutException]::new()) }
     if ($Uri -like 'https://upload.invalid/*') {
         $session = $Sp.Sessions[$Uri]
         if ($Headers -and $Headers.Contains('Authorization')) { throw 'token sent to upload URL' }
@@ -132,7 +134,9 @@ function global:Invoke-RestMethod {
     throw "Unexpected request: $Method $path"
 }
 function global:Invoke-WebRequest {
-    [CmdletBinding()]param($Method, $Uri, $Headers, $OutFile)
+    [CmdletBinding()]param($Method, $Uri, $Headers, $OutFile, $ConnectionTimeoutSeconds, $OperationTimeoutSeconds)
+    if (-not $ConnectionTimeoutSeconds -or -not $OperationTimeoutSeconds) { throw 'A request without a time limit can hang.' }
+    if ($Sp.HangDownload -gt 0) { $Sp.HangDownload--; throw [AggregateException]::new([TimeoutException]::new()) }
     if ($Uri -match '/drives/([^/]+)/items/(\d+)/content$') {
         $library, $id = [uri]::UnescapeDataString($Matches[1]), [int]$Matches[2]
         $Sp.Downloads++
@@ -295,6 +299,13 @@ try {
     Assert-True ($output -match '0 succeeded, 3 failed') "Altered files do not stop the run: $output"
     $Sp.Rewrites = $false
     foreach ($id in $several) { $null = $Sp.Lists['Lib A'].Remove((Find-File 'Lib A' { $_.Fields.ImmichAssetId -ceq $id })); $null = $global:Immich.Remove($id) }
+
+    # Requests that time out because the network dropped are repeated.
+    $dropped = Add-Asset 40 Ann 'dropped.jpg'
+    $Sp.Hang = 2; $Sp.HangDownload = 2
+    $output = Invoke-Sync @{ Apply = $true; AssetId = $dropped }
+    Assert-True ($output -match '1 succeeded, 0 failed' -and $Sp.Hang + $Sp.HangDownload -eq 0) "Timeouts are retried: $output"
+    $null = $Sp.Lists['Lib A'].Remove((Find-File 'Lib A' { $_.Fields.ImmichAssetId -ceq $dropped })); $null = $global:Immich.Remove($dropped)
 
     # A file deleted from SharePoint is put back.
     $gone = Find-File 'Lib A' { $_.Fields.ImmichAssetId -ceq $late }
