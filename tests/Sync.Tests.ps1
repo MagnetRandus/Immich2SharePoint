@@ -15,7 +15,7 @@ function Assert-Equal($Expected, $Actual, [string]$Message) {
 function Assert-True($Value, [string]$Message) { Assert-Equal $true ([bool]$Value) $Message }
 
 # --- Fake SharePoint -----------------------------------------------------
-$global:Sp = @{ Lists = @{}; Folders = @{}; Sessions = @{}; NextId = 1; Uploads = 0; Downloads = 0; Writes = 0; Chunks = @(); FailChunk = 0; Fail = $null; Busy = 0; Rewrites = $false; Columns = @{}; Views = @{} }
+$global:Sp = @{ Lists = @{}; Folders = @{}; Sessions = @{}; NextId = 1; Uploads = 0; Downloads = 0; Writes = 0; Chunks = @(); FailChunk = 0; Fail = $null; Busy = 0; Rewrites = $false; ParserDisabled = @{}; Columns = @{}; Views = @{} }
 function global:Reset-Counters { $Sp.Uploads = 0; $Sp.Downloads = 0; $Sp.Writes = 0; $Sp.Chunks = @() }
 foreach ($name in 'Lib A', 'Lib B', 'Photo Metadata List') { $Sp.Lists[$name] = [Collections.Generic.List[object]]::new() }
 function global:Copy-Fields($Fields) { $copy = [Collections.Generic.Dictionary[string, object]]::new(); foreach ($k in $Fields.Keys) { $copy[$k] = $Fields[$k] }; $copy }
@@ -26,7 +26,8 @@ function global:Add-PnPFieldFromXml { [CmdletBinding()]param($List, $FieldXml, $
 function global:Get-PnPView { [CmdletBinding()]param($List, $Connection) $Sp.Views[$List].Keys | ForEach-Object { [pscustomobject]@{ Title = $_ } } }
 function global:Add-PnPView { [CmdletBinding()]param($List, $Title, $Fields, $Query, $RowLimit, [switch]$Paged, $Connection) if ($Sp.Views[$List].Contains($Title)) { throw 'view exists' }; $null = [xml]"<Query>$Query</Query>"; $Sp.Views[$List][$Title] = @{}; $Sp.Writes++ }
 function global:Set-PnPView { [CmdletBinding()]param($List, $Identity, $Fields, $Values, $Connection) $Sp.Views[$List][$Identity] = $Values; $Sp.Writes++ }
-function global:Get-PnPList { param($Identity, $Connection) [pscustomobject]@{ Id = $Identity } }
+function global:Get-PnPList { [CmdletBinding()]param($Identity, $Includes, $Connection) [pscustomobject]@{ Id = $Identity; ParserDisabled = [bool]$Sp.ParserDisabled[$Identity] } }
+function global:Set-PnPList { [CmdletBinding()]param($Identity, $ParserDisabled, $Connection) $Sp.ParserDisabled[$Identity] = $ParserDisabled; $Sp.Writes++ }
 function global:Get-PnPListItem {
     [CmdletBinding()]param($List, $PageSize, $Fields, $Id, $Query, $Connection)
     foreach ($item in @($Sp.Lists[$List])) {
@@ -85,8 +86,10 @@ function global:Invoke-RestMethod {
         if ([long]$Matches[1] -ne $session.Data.Length) { throw (New-HttpFailure 416) }
         $session.Data.Write($Body, 0, $Body.Length); $Sp.Chunks += $Body.Length
         if ($session.Data.Length -lt [long]$Matches[3]) { return [pscustomobject]@{ nextExpectedRanges = @() } }
-        $id = $Sp.NextId++; $Sp.Uploads++
+        $Sp.Uploads++
         $bytes = $session.Data.ToArray()
+        if ($session.Existing) { $session.Existing.Bytes = $bytes; $session.Existing.Fields.File_x0020_Size = "$($bytes.Length)"; return [pscustomobject]@{ id = "$($session.Existing.Fields.ID)" } }
+        $id = $Sp.NextId++
         $Sp.Lists[$session.Library].Add(@{ Path = $session.Path; Bytes = $bytes; Fields = @{ ID = $id; File_x0020_Size = "$($bytes.Length)" } })
         return [pscustomobject]@{ id = "$id" }
     }
@@ -108,10 +111,16 @@ function global:Invoke-RestMethod {
             $folder = $parent + ($Body | ConvertFrom-Json).name
             $Sp.Folders["$library/$folder"] = $true; return [pscustomobject]@{ id = "F:$folder" }
         }
+        '^drives/([^/]+)/items/(\d+)/createUploadSession$' {
+            $library, $id = $Matches[1], $Matches[2]
+            $url = "https://upload.invalid/$($Sp.NextId++)"
+            $Sp.Sessions[$url] = @{ Library = $library; Existing = Find-File $library { $_.Fields.ID -eq $id }; Data = [IO.MemoryStream]::new() }
+            return [pscustomobject]@{ uploadUrl = $url }
+        }
         '^drives/([^/]+)/items/F:(.+):/(.+):/createUploadSession$' {
             if ($null -ne $Body) { throw 'body not allowed' }
             $url = "https://upload.invalid/$($Sp.NextId++)"
-            $Sp.Sessions[$url] = @{ Library = $Matches[1]; Path = "$($Matches[2])/$($Matches[3])"; Data = [IO.MemoryStream]::new() }
+            $Sp.Sessions[$url] = @{ Existing = $null; Library = $Matches[1]; Path = "$($Matches[2])/$($Matches[3])"; Data = [IO.MemoryStream]::new() }
             return [pscustomobject]@{ uploadUrl = $url }
         }
         '^drives/([^/]+)/items/(\d+)\?' {
@@ -220,6 +229,7 @@ try {
     & $filters -Connection $connection -SettingsPath (Join-Path $root 'settings.json') 6>$null
     Assert-Equal 0 $Sp.Writes 'Adding filters is a dry run by default'
     foreach ($time in 1, 2) { & $filters -Connection $connection -SettingsPath (Join-Path $root 'settings.json') -Apply 6>$null }
+    Assert-Equal 'True,True' "$($Sp.ParserDisabled['Lib A']),$($Sp.ParserDisabled['Lib B'])" 'SharePoint is told not to rewrite files'
     Assert-Equal 'All photos,2030,Favorites,Videos' ($Sp.Views['Lib A'].Keys -join ',') 'The views are added once'
     Assert-Equal 'True,TILES' "$($Sp.Views['Lib A']['All photos'].DefaultView),$($Sp.Views['Lib A']['2030'].ViewType2)" 'Views show thumbnails'
 
@@ -272,11 +282,19 @@ try {
     $output = Invoke-Sync @{ Apply = $true; AssetId = $rewritten, $odd }
     Assert-True ($output -match '0 succeeded, 2 failed') "A rewritten file is reported: $output"
     $Sp.Rewrites = $false
-    foreach ($id in $rewritten, $odd) { $null = $Sp.Lists['Lib A'].Remove((Find-File 'Lib A' { $_.Fields.ImmichAssetId -ceq $id })) }
     $output = Invoke-Sync @{ Apply = $true; AssetId = $rewritten }
+    Assert-Equal "1,$($global:Immich[$rewritten].bytes)" "$($Sp.Uploads),$((Find-File 'Lib A' { $_.Fields.ImmichAssetId -ceq $rewritten }).Bytes.Length)" "The original is put back in the same place: $output"
     Assert-True ($output -match '1 succeeded, 0 failed') "Only the chosen asset is handled: $output"
     $output = Invoke-Sync @{ Apply = $true }
     Assert-True ($output -match '1 succeeded, 0 failed') "The other one is restored: $output"
+
+    # Many altered files in a row must not end the run.
+    $Sp.Rewrites = $true
+    $several = foreach ($n in 30..32) { Add-Asset $n Ann "altered-$n.jpg" }
+    $output = Invoke-Sync @{ Apply = $true; AssetId = $several; StopAfterFailures = 2 }
+    Assert-True ($output -match '0 succeeded, 3 failed') "Altered files do not stop the run: $output"
+    $Sp.Rewrites = $false
+    foreach ($id in $several) { $null = $Sp.Lists['Lib A'].Remove((Find-File 'Lib A' { $_.Fields.ImmichAssetId -ceq $id })); $null = $global:Immich.Remove($id) }
 
     # A file deleted from SharePoint is put back.
     $gone = Find-File 'Lib A' { $_.Fields.ImmichAssetId -ceq $late }

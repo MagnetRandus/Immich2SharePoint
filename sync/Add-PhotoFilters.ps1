@@ -1,7 +1,8 @@
 #Requires -Version 7.4
 <#
 .SYNOPSIS
-Adds filter columns and thumbnail views to the photo libraries.
+Adds filter columns and thumbnail views to the photo libraries, and stops
+SharePoint from rewriting the photos in them.
 
 .DESCRIPTION
 Without -Apply this only reports what is missing. It adds columns and views, and
@@ -36,6 +37,12 @@ foreach ($owner in $settings.owners) {
     Write-Host "$library"
     $fields = @(Get-PnPField -List $library -Connection $Connection -ErrorAction Stop)
     if ($fields.InternalName -cnotcontains 'ImmichAssetId') { throw "'$library' is not one of the backup's photo libraries." }
+    # SharePoint otherwise copies column values into some photos, so that they no
+    # longer match the originals.
+    if (-not (Get-PnPList -Identity $library -Includes ParserDisabled -Connection $Connection -ErrorAction Stop).ParserDisabled) {
+        Write-Host '  stop SharePoint from rewriting files'
+        if ($Apply) { $null = Set-PnPList -Identity $library -ParserDisabled $true -Connection $Connection -ErrorAction Stop }
+    }
     foreach ($column in $script:FilterColumns) {
         $existing = @($fields | Where-Object InternalName -CEQ $column.Name)
         if ($existing.Count) {

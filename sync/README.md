@@ -39,6 +39,11 @@ Then add the filter columns and thumbnail views to the libraries. Without
 ./sync/Add-PhotoFilters.ps1 -Connection $connection -Apply
 ```
 
+This also turns on `ParserDisabled` for the libraries. By default SharePoint
+copies column values into some photos, which then no longer match the originals.
+The sync refuses to upload to a library without this setting. If SharePoint has
+altered a copy before it was confirmed, the next run puts the original back.
+
 ## Browsing
 
 SharePoint copies its built-in **Title** column into JPEG files, which changes

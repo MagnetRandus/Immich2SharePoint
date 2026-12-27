@@ -18,6 +18,8 @@ function Get-GraphHeaders([object]$Connection) {
     @{ Authorization = "Bearer $(Get-PnPAccessToken -Connection $Connection)" }
 }
 
+$script:AlteredFile = 'The archived file differs from the original in Immich.'
+
 function Invoke-WithRetry([scriptblock]$Action, [int]$Attempts = 5) {
     for ($attempt = 1; ; $attempt++) {
         try { return & $Action }
@@ -358,7 +360,7 @@ function Assert-ArchivedBytes([object]$Destination, [string]$DriveItemId, [strin
         Invoke-WithRetry {
             Save-Immich2SPGraphDriveItemContent $script:Graph $Destination.DriveId $DriveItemId (Get-GraphHeaders $Connection) $file
         }
-        Assert-Immich2SPFileSha256 $file $Sha256 'The archived file differs from the original in Immich.'
+        Assert-Immich2SPFileSha256 $file $Sha256 $script:AlteredFile
     }
     finally { Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue }
 }
@@ -415,7 +417,22 @@ function Sync-Asset {
             finally { Remove-Item -LiteralPath $source -Force -ErrorAction SilentlyContinue }
         }
     }
-    if ($Plan.Photo -and -not $verified) { Assert-ArchivedBytes $destination $file.id $Facts.sha256 $WorkDirectory $Connection }
+    if ($Plan.Photo -and -not $verified) {
+        try { Assert-ArchivedBytes $destination $file.id $Facts.sha256 $WorkDirectory $Connection }
+        catch {
+            if ($_.Exception.Message -notlike "*$script:AlteredFile*") { throw }
+            # SharePoint altered this copy before it was ever confirmed. Put the original
+            # back as a new version of the same file.
+            $source = Join-Path $WorkDirectory "original-$([guid]::NewGuid().ToString('N'))"
+            try {
+                & $FetchOriginal $source
+                Assert-Immich2SPFileSha256 $source $Facts.sha256 'The original changed while it was being read.'
+                $session = Invoke-Graph $Connection 'start the replacement' POST "$drive/items/$($file.id)/createUploadSession"
+                $file = Send-FileInChunks $session.uploadUrl $source
+            }
+            finally { Remove-Item -LiteralPath $source -Force -ErrorAction SilentlyContinue }
+        }
+    }
 
     $identity = Invoke-Graph $Connection 'read the file identity' GET "$drive/items/$($file.id)?`$select=id,webUrl,sharepointIds"
     $document = [pscustomobject]@{
@@ -441,7 +458,7 @@ function Sync-Asset {
     # SharePoint can write column values into the file itself, so check it afterwards.
     if ($verified) {
         $size = [long](Invoke-Graph $Connection 'read the file size' GET "$drive/items/$($file.id)?`$select=id,size").size
-        if ($size -ne [long]$Facts.bytes) { throw 'The archived file differs from the original in Immich.' }
+        if ($size -ne [long]$Facts.bytes) { throw $script:AlteredFile }
     }
     else { Assert-ArchivedBytes $destination $file.id $Facts.sha256 $WorkDirectory $Connection }
 

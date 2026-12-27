@@ -136,6 +136,9 @@ try {
     foreach ($library in @($owners.library | Sort-Object -Unique)) {
         $names = @((Get-PnPField -List $library -Connection $Connection -ErrorAction Stop).InternalName)
         if ($script:FilterColumns.Name | Where-Object { $names -cnotcontains $_ }) { throw "'$library' has no filter columns yet. Run Add-PhotoFilters.ps1 first." }
+        if (-not $Audit -and -not (Get-PnPList -Identity $library -Includes ParserDisabled -Connection $Connection -ErrorAction Stop).ParserDisabled) {
+            throw "SharePoint may still rewrite photos in '$library'. Run Add-PhotoFilters.ps1 first."
+        }
     }
 
     # 3. Work through it in small groups, so an interruption loses little.
@@ -185,8 +188,9 @@ try {
             }
             catch {
                 $failed++
-                $consecutive++
                 $problem = Get-Immich2SPSafePowerShellError $_
+                # An altered file says something about that file, not about the connection.
+                if ($problem.Message -notlike "*$script:AlteredFile*") { $consecutive++ }
                 Write-Warning "${id}: $($problem.Message)"
                 Add-Content -LiteralPath $report -Value "$id FAILED $($plan.State) $($problem.Script):$($problem.Line) $($problem.Message)"
                 if ($consecutive -ge $StopAfterFailures) { throw "Stopped after $consecutive failures in a row. The next run continues from here." }
