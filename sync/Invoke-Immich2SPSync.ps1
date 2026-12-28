@@ -85,8 +85,9 @@ $null = New-Item -ItemType Directory -Path $work
 & chmod 700 -- $root $work
 
 $progressFile = Join-Path $root "progress-$Part-of-$Parts.json"
-$script:Progress = [ordered]@{ State = ''; Updated = ''; Total = 0; Done = 0; Failed = 0; Conflicts = 0; SecondsLeft = $null }
+$script:Progress = [ordered]@{ State = ''; Updated = ''; Total = 0; Done = 0; Failed = 0; Unreadable = 0; Conflicts = 0; SecondsLeft = $null }
 $failed = 0
+$unreadable = 0
 $outcome = 'stopped'
 try {
     if ($Apply -or $Audit) { Save-Progress 'starting' }
@@ -166,7 +167,16 @@ try {
             try {
                 $fact = $facts[$id]
                 if (-not $fact) { throw 'The original was not inspected.' }
-                if (Get-Optional $fact 'error') { throw "The original could not be read ($($fact.error))." }
+                if (Get-Optional $fact 'error') {
+                    # Damaged or missing in Immich itself. Trying again at once cannot
+                    # help, so report it and go on; the next run looks at it again.
+                    $unreadable++
+                    $consecutive++
+                    Write-Warning "${id}: the original in Immich is damaged or missing ($($fact.error))."
+                    Add-Content -LiteralPath $report -Value "$id UNREADABLE $($plan.State) $($fact.error)"
+                    if ($consecutive -ge $StopAfterFailures) { throw "Stopped: $consecutive files in a row could not be handled. The next run continues from here." }
+                    continue
+                }
                 if ($Audit) {
                     $destination = Get-Destination $plan.Library $Connection
                     $file = Invoke-Graph $Connection 'find the archived file' GET "sites/$($destination.SiteId)/lists/$($destination.ListId)/items/$($plan.Photo.ItemId)/driveItem"
@@ -195,9 +205,10 @@ try {
                 Add-Content -LiteralPath $report -Value "$id FAILED $($plan.State) $($problem.Script):$($problem.Line) $($problem.Message)"
                 if ($consecutive -ge $StopAfterFailures) { throw "Stopped after $consecutive failures in a row. The next run continues from here." }
             }
-            $handled = $done + $failed
+            $handled = $done + $failed + $unreadable
             $script:Progress.Done = $before + $done
             $script:Progress.Failed = $failed
+            $script:Progress.Unreadable = $unreadable
             $script:Progress.SecondsLeft = [long]($clock.Elapsed.TotalSeconds / $handled * ($queue.Count - $handled))
             Save-Progress 'running'
             if ($shown.Elapsed.TotalSeconds -ge 60 -or $handled -eq $queue.Count) {
@@ -206,8 +217,10 @@ try {
             }
         }
     }
+    $script:Progress.Unreadable = $unreadable
     $outcome = 'finished'
     Write-Host "`nFinished: $done succeeded, $failed failed, $($conflicts.Count) conflicts."
+    if ($unreadable) { Write-Warning "$unreadable files are NOT backed up: their originals in Immich are damaged or missing. They are listed above." }
 }
 finally {
     if ($Apply -or $Audit) { Save-Progress $outcome }

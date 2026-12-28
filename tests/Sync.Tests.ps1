@@ -307,6 +307,14 @@ try {
     Assert-True ($output -match '1 succeeded, 0 failed' -and $Sp.Hang + $Sp.HangDownload -eq 0) "Timeouts are retried: $output"
     $null = $Sp.Lists['Lib A'].Remove((Find-File 'Lib A' { $_.Fields.ImmichAssetId -ceq $dropped })); $null = $global:Immich.Remove($dropped)
 
+    # An original that is missing in Immich is reported, but does not cause retries.
+    $missing = Add-Asset 41 Ann 'missing.jpg'; Remove-Item $global:Immich[$missing].path
+    $output = Invoke-Sync @{ Apply = $true; AssetId = $missing }
+    Assert-True ($output -match '0 succeeded, 0 failed' -and $output -match '1 files are NOT backed up' -and $output -notmatch 'THREW') "A missing original is reported: $output"
+    $output = Invoke-Sync @{ Apply = $true; AssetId = $missing; StopAfterFailures = 1 }
+    Assert-True ($output -match 'THREW: Stopped') "Many unreadable originals in a row stop the run: $output"
+    $null = $global:Immich.Remove($missing)
+
     # A file deleted from SharePoint is put back.
     $gone = Find-File 'Lib A' { $_.Fields.ImmichAssetId -ceq $late }
     $null = $Sp.Lists['Lib A'].Remove($gone)
@@ -347,9 +355,9 @@ try {
     Assert-Equal $long (Get-ViewerUrl $long) 'A viewer link that is too long becomes a plain link'
 
     # The progress screen adds up the parts.
-    foreach ($n in 1, 2) { @{ State = 'finished'; Updated = [datetime]::UtcNow.ToString('o'); Total = 1000; Done = 1000 - $n; Failed = $n; Conflicts = 0; SecondsLeft = 0 } | ConvertTo-Json | Set-Content (Join-Path $root "work/progress-$n-of-2.json") }
+    foreach ($n in 1, 2) { @{ State = 'finished'; Updated = [datetime]::UtcNow.ToString('o'); Total = 1000; Done = 1000 - $n; Failed = $n; Unreadable = 1; Conflicts = 0; SecondsLeft = 0 } | ConvertTo-Json | Set-Content (Join-Path $root "work/progress-$n-of-2.json") }
     $screen = & (Join-Path $repository 'sync/Show-Backup.ps1') -Parts 2 -SettingsPath (Join-Path $root 'settings.json') -Once 6>&1 | Out-String
-    Assert-True ($screen -match 'TOTAL  1,997 of 2,000 done \(99\.\d%\)   3 to go   3 failed' -and $screen -match 'some photos failed') "The progress of all parts is added up: $screen"
+    Assert-True ($screen -match 'TOTAL  1,997 of 2,000 done \(99\.\d%\)   3 to go   3 failed' -and $screen -match 'some photos failed' -and $screen -match '2 NOT backed up') "The progress of all parts is added up: $screen"
     $saved = Get-Content (Join-Path $root 'work/progress-1-of-1.json') -Raw | ConvertFrom-Json
     Assert-Equal 'finished,1' "$($saved.State),$($saved.Failed)" 'A run records its progress'
 

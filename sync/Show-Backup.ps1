@@ -27,6 +27,8 @@ while ($true) {
         $end = [datetime]::Now.AddSeconds($left[-1])
         Write-Host ('Ready around {0:ddd d MMM HH:mm}, at the current pace' -f $end)
     }
+    $unreadable = & $sum Unreadable
+    if ($unreadable) { Write-Host "$unreadable NOT backed up: damaged or missing in Immich. The .log files list them as UNREADABLE." }
     $states = foreach ($row in $rows) {
         $quiet = ([datetime]::UtcNow - ([datetime]$row.Updated).ToUniversalTime()).TotalMinutes
         if ($row.State -ceq 'running' -and $quiet -gt 20) { "running, no news for $([int]$quiet) min" } else { $row.State }
