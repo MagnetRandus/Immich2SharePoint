@@ -5,7 +5,8 @@ Archives every active Immich asset and its metadata to SharePoint.
 
 .DESCRIPTION
 Without -Apply this only reports what a run would do and writes nothing to
-SharePoint. Immich is only ever read. Archived files are never overwritten or
+SharePoint. Immich is only read, except that an original that is empty or holds
+nothing but zeros is moved to the folder immichDamaged. Archived files are never overwritten or
 deleted, and assets removed from Immich stay in SharePoint.
 
 A file is uploaded once per Immich asset ID. Later runs compare Immich's
@@ -47,7 +48,8 @@ if (-not (Get-Command Get-PnPListItem -ErrorAction Ignore)) { Import-Module PnP.
 function Resolve-HomePath([string]$Path) { $Path -replace '^~(?=/|$)', $HOME }
 
 function Invoke-ImmichSource([string]$Command, [string]$OutputPath, [string]$InputPath) {
-    $arguments = @((Join-Path $PSScriptRoot 'immich_source.py'), $Command, '--settings', $SettingsPath, '--output', $OutputPath)
+    $arguments = @((Join-Path $PSScriptRoot 'immich_source.py'), $Command, '--settings', $SettingsPath)
+    if ($OutputPath) { $arguments += '--output', $OutputPath }
     if ($InputPath) { $arguments += '--input', $InputPath }
     & python3 @arguments
     if ($LASTEXITCODE -ne 0) { throw "Reading from Immich failed ($Command)." }
@@ -172,8 +174,15 @@ try {
                     # help, so report it and go on; the next run looks at it again.
                     $unreadable++
                     $consecutive++
-                    Write-Warning "${id}: the original in Immich is damaged or missing ($($fact.error))."
-                    Add-Content -LiteralPath $report -Value "$id UNREADABLE $($plan.State) $($fact.error)"
+                    $damage = Get-Optional $fact 'damage'
+                    if ($Apply -and $damage -ceq 'empty') {
+                        $one = Join-Path $work 'damaged.jsonl'
+                        Write-JsonLines @($plan.Asset) $one
+                        try { Invoke-ImmichSource set-aside '' $one; $damage = 'empty, moved to immichDamaged' }
+                        catch { $damage = 'empty, left in place' }
+                    }
+                    Write-Warning "${id}: the original in Immich is damaged or missing ($damage)."
+                    Add-Content -LiteralPath $report -Value "$id UNREADABLE $($plan.State) $damage"
                     if ($consecutive -ge $StopAfterFailures) { throw "Stopped: $consecutive files in a row could not be handled. The next run continues from here." }
                     continue
                 }

@@ -1,8 +1,9 @@
 # Archiving Immich to SharePoint
 
 Copies every active Immich asset to its owner's SharePoint library and keeps its
-details in the metadata list. Immich is only ever read. Nothing in SharePoint is
-overwritten or deleted.
+details in the metadata list. Nothing in SharePoint is overwritten or deleted.
+Immich is only read, with one exception: an original that is empty or holds
+nothing but zeros is moved to the folder `immichDamaged` in Immich's library.
 
 - **Each asset is uploaded once.** It is recognised by its Immich ID, so renaming
   or moving it in Immich does not upload it again.
@@ -58,7 +59,7 @@ SharePoint refuses a view that has to go through more than 5,000 files. A
 library with more than 4,000 therefore has no **All photos** view, and a busy
 year is split into months. To find one person or album across all years of such
 a library, use SharePoint's search box. Run `Add-PhotoFilters.ps1` again each
-January to add the new year.
+January to add the new year; the daily backup does it every Monday.
 
 ## Running the full backup
 
@@ -70,11 +71,29 @@ January to add the new year.
 ```
 
 It works in four parts inside tmux, or as many as `BACKUP_PARTS` says. The top pane shows the total done, to go
-and failed, and when it should be ready. Press Ctrl+B and then D to leave it
-running in the background; `backup.sh` brings you back. If there is no saved
+and failed, and when it should be ready. Press Ctrl+B, let go, and press
+a small d to leave it running in the background; `backup.sh` brings you back. If there is no saved
 SharePoint sign-in, it shows a code to enter in a browser before it starts.
 Failed photos are tried again, and after a restart of the computer the same
 command continues. Each run writes a `.log` file in the work directory.
+
+## Running it every day
+
+```bash
+./sync/backup.sh schedule 03:00   # every day at this time; a missed run is made up later
+./sync/backup.sh status           # the last daily run and the next one
+```
+
+This makes a systemd timer for the user, who must stay logged in to the desktop
+with the keyring unlocked. A failed run shows a message on the desktop.
+
+## Damaged originals
+
+An original that is empty or all zeros is moved to `immichDamaged`, a day after
+it arrived at the earliest, and is never deleted. Immich still lists the photo,
+without a picture. Originals that are missing, or damaged but not empty, are only
+reported. Set `libraryPath` under `immich` if Immich's library is not at `/data`
+inside its container.
 
 ## Running parts of it by hand
 

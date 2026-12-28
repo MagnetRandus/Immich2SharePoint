@@ -315,6 +315,26 @@ try {
     Assert-True ($output -match 'THREW: Stopped') "Many unreadable originals in a row stop the run: $output"
     $null = $global:Immich.Remove($missing)
 
+    # Originals without content are set aside. Damaged ones that hold data stay.
+    $settingsFile = Join-Path $root 'settings.json'
+    $config = Get-Content $settingsFile -Raw | ConvertFrom-Json
+    $config.immich | Add-Member libraryPath "$disk"; $config | ConvertTo-Json -Depth 5 | Set-Content $settingsFile
+    $empty = Add-Asset 42 Ann 'empty.jpg' 0; $zeros = Add-Asset 43 Ann "ze'ro s.png" 5000; $broken = Add-Asset 44 Ann 'broken.jpg'; $fresh = Add-Asset 45 Ann 'fresh.jpg' 0
+    [IO.File]::WriteAllBytes($global:Immich[$zeros].path, [byte[]]::new(5000))
+    foreach ($id in $empty, $zeros, $broken) { (Get-Item $global:Immich[$id].path).LastWriteTime = [datetime]::Now.AddDays(-3) }
+    $good = Get-Content $exiftool -Raw
+    Set-Content $exiftool "#!/bin/sh`nexit 1`n"
+    $output = Invoke-Sync @{ AssetId = $empty, $zeros }
+    Assert-True (Test-Path $global:Immich[$zeros].path) 'A dry run moves nothing'
+    $output = Invoke-Sync @{ Apply = $true; AssetId = $empty, $zeros, $broken, $fresh }
+    $aside = @(Get-ChildItem (Join-Path $disk 'immichDamaged') | ForEach-Object Name | Sort-Object) -join ','
+    Assert-Equal "${empty}_empty.jpg,${zeros}_ze'ro s.png" $aside "Only old originals without content are moved: $output"
+    Assert-True ((Test-Path $global:Immich[$broken].path) -and (Test-Path $global:Immich[$fresh].path)) 'Others stay where they are'
+    $output = Invoke-Sync @{ Apply = $true; AssetId = $empty }
+    Assert-True ($output -match 'set aside') "A moved original is recognised: $output"
+    Set-Content $exiftool $good
+    foreach ($id in $empty, $zeros, $broken, $fresh) { $null = $global:Immich.Remove($id) }
+
     # A file deleted from SharePoint is put back.
     $gone = Find-File 'Lib A' { $_.Fields.ImmichAssetId -ceq $late }
     $null = $Sp.Lists['Lib A'].Remove($gone)

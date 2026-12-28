@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Read-only access to Immich, on this computer or over SSH: list assets, inspect originals, fetch bytes.
+"""Access to Immich, on this computer or over SSH: list assets, inspect originals, fetch bytes.
 
-Nothing is written on the Immich host. Originals are read through the Immich
+Only set-aside changes anything on the Immich host. Originals are read through the Immich
 server container, so any path Immich itself can read works, whatever
 characters it contains.
 
@@ -9,6 +9,8 @@ characters it contains.
   inspect  everything Immich and ExifTool know about the assets given,
            plus the SHA-256 and size of their originals
   fetch    copy one original to a local file
+  set-aside  move one original that is empty or holds nothing but zeros to the
+           folder immichDamaged in Immich's library; any other file stays
 """
 from __future__ import annotations
 
@@ -119,6 +121,20 @@ def fill(sql: str, parts: dict[str, str]) -> str:
     return sql
 
 
+DAMAGED_FOLDER = "immichDamaged"
+
+# Moves $1 to $2, but only a file that certainly holds no picture: empty, or zeros
+# from start to end. A file that arrived in the last day may still be on its way.
+SET_ASIDE_SCRIPT = r'''
+set -e
+[ -f "$1" ] && [ ! -L "$1" ] && [ ! -e "$2" ] || exit 3
+[ -n "$(find "$1" -mmin +1440)" ] || exit 4
+[ "$(tr -d '\000' < "$1" | head -c 1 | wc -c)" -eq 0 ] || exit 5
+mkdir -p "$(dirname "$2")"
+mv -n "$1" "$2"
+[ -e "$2" ] && [ ! -e "$1" ]
+'''
+
 INSPECT_PROGRAM = r'''
 import base64, gzip, json, subprocess, sys
 job = json.load(sys.stdin)
@@ -144,6 +160,8 @@ for asset in job["assets"]:
             raise ValueError("source path is not absolute")
         result["sha256"] = run("sha256sum", path).decode("utf-8", "replace").lstrip("\\")[:64]
         result["bytes"] = int(run("stat", "-c", "%s", path))
+        if not result["bytes"]:
+            raise ValueError("the original is empty")
         raw = exif(tool, path, "-ee")
         result["timedTagsOmitted"] = False
         if len(base64.b64encode(gzip.compress(raw.encode("utf-8")))) > job["maxEncodedExif"]:
@@ -151,7 +169,15 @@ for asset in job["assets"]:
             result["timedTagsOmitted"] = True
         result["exif"] = raw
     except Exception as error:
-        result = {"id": asset["id"], "error": type(error).__name__}
+        result = {"id": asset["id"], "error": type(error).__name__, "damage": "unreadable"}
+        try:
+            if run("sh", "-c", 'if [ -e "$1" ]; then echo here; fi', "sh", path).strip() != b"here":
+                aside = run("sh", "-c", 'if [ -e "$1" ]; then echo here; fi', "sh", asset["aside"]).strip() == b"here"
+                result["damage"] = "set aside" if aside else "missing"
+            elif run("sh", "-c", "tr -d '\\000' < \"$1\" | head -c 1 | wc -c", "sh", path).strip() == b"0":
+                result["damage"] = "empty"
+        except Exception:
+            pass
     print(json.dumps(result), flush=True)
 '''
 
@@ -166,6 +192,7 @@ class Immich:
         self.target = immich.get("sshTarget")  # none: Immich runs on this computer
         self.server = immich.get("serverContainer", "immich_server")
         self.database = immich.get("databaseContainer", "immich_postgres")
+        self.library = immich.get("libraryPath", "/data").rstrip("/")
 
     def _run(self, command: list[str], what: str, stdin: bytes = b"", stdout=subprocess.PIPE) -> bytes:
         if self.target:
@@ -193,7 +220,7 @@ class Immich:
 
     def inspect(self, assets: list[dict]) -> list[dict]:
         job = {"container": self.server, "maxEncodedExif": MAX_ENCODED_EXIF,
-               "assets": [{"id": a["id"], "path": a["path"]} for a in assets]}
+               "assets": [{"id": a["id"], "path": a["path"], "aside": self._aside(a)} for a in assets]}
         output = self._run(["python3", "-c", INSPECT_PROGRAM], "Inspecting originals",
                            json.dumps(job).encode("utf-8"))
         results = [json.loads(line) for line in output.decode("utf-8").split("\n") if line]
@@ -219,6 +246,16 @@ class Immich:
         parts["ids"] = ", ".join(f"'{i}'" for i in ids)
         return {row["id"]: row for row in map(json.loads, self._query(fill(DETAILS_SQL, parts)))}
 
+    def _aside(self, asset: dict) -> str:
+        return f"{self.library}/{DAMAGED_FOLDER}/{asset['id']}_{asset['path'].rsplit('/', 1)[-1]}"
+
+    def set_aside(self, asset: dict) -> None:
+        path = asset["path"]
+        if not path.startswith(self.library + "/") or "/../" in path or path.startswith(f"{self.library}/{DAMAGED_FOLDER}/"):
+            raise SourceError("the original is outside Immich's library")
+        self._run(["docker", "exec", self.server, "sh", "-c", SET_ASIDE_SCRIPT, "sh", path, self._aside(asset)],
+                  "Setting the original aside")
+
     def fetch(self, path: str, destination: Path) -> None:
         if not path.startswith("/"):
             raise SourceError("source path is not absolute")
@@ -240,22 +277,28 @@ def write_lines(path: Path, rows: list[dict]) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("command", choices=("list", "inspect", "fetch"))
+    parser.add_argument("command", choices=("list", "inspect", "fetch", "set-aside"))
     parser.add_argument("--settings", type=Path, required=True)
-    parser.add_argument("--input", type=Path, help="JSON lines of assets, for inspect and fetch")
-    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--input", type=Path, help="JSON lines of assets, for all but list")
+    parser.add_argument("--output", type=Path, help="for all but set-aside")
     args = parser.parse_args(argv)
     os.umask(0o077)
     try:
         immich = Immich(json.loads(args.settings.read_text(encoding="utf-8")))
         if args.command == "list":
+            if args.output is None:
+                parser.error("--output is required")
             write_lines(args.output, immich.list_assets())
             return 0
         if args.input is None:
             parser.error("--input is required")
+        if args.output is None and args.command != "set-aside":
+            parser.error("--output is required")
         assets = [json.loads(line) for line in args.input.read_text(encoding="utf-8").splitlines() if line]
         if args.command == "inspect":
             write_lines(args.output, immich.inspect(assets))
+        elif args.command == "set-aside":
+            immich.set_aside(assets[0])
         else:
             immich.fetch(assets[0]["path"], args.output)
         return 0
