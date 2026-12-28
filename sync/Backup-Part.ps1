@@ -2,7 +2,7 @@
 # Signs in and runs one part of the backup. Started by backup.sh.
 [CmdletBinding()]
 param(
-    [ValidateSet('Prepare', 'Check', 'Run', 'Audit')][string]$Mode = 'Check',
+    [ValidateSet('Prepare', 'Check', 'Run', 'Audit', 'Views')][string]$Mode = 'Check',
     [int]$Part = 1,
     [int]$Parts = 1,
     [string]$SettingsPath = (Join-Path $PSScriptRoot 'settings.local.json')
@@ -21,6 +21,11 @@ function Connect-Site {
 if ($Mode -ceq 'Prepare') {
     $null = Get-PnPList -Identity $settings.sharepoint.metadataList -Connection (Connect-Site) -ErrorAction Stop
     Get-ChildItem -Path ($settings.workDirectory -replace '^~(?=/|$)', $HOME) -Filter 'progress-*.json' -ErrorAction Ignore | Remove-Item
+    return
+}
+
+if ($Mode -ceq 'Views') {
+    & (Join-Path $PSScriptRoot 'Add-PhotoFilters.ps1') -Connection (Connect-Site) -SettingsPath $SettingsPath -Apply
     return
 }
 
