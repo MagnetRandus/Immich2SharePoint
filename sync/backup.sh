@@ -42,11 +42,18 @@ esac
 if running; then show; exit; fi
 echo 'Checking the SharePoint sign-in...'
 part -Mode Prepare
-if exists; then tmux kill-session -t "=$session"; fi
 
 # Pane 0 shows the total, the others one part each. Starting them apart keeps
 # their sign-ins from getting in each other's way.
-tmux new-session -d -s "$session" -x 200 -y 50 "sleep 1; exec pwsh -NoProfile -File '$here/Show-Backup.ps1' -Parts $parts"
+#
+# Closing the last session ends tmux itself, and a new session created at that
+# moment fails. So the new one is made first and then takes the old one's place.
+new="$session-new"
+tmux kill-session -t "=$new" 2>/dev/null || true
+create() { tmux new-session -d -s "$new" -x 200 -y 50 "sleep 1; exec pwsh -NoProfile -File '$here/Show-Backup.ps1' -Parts $parts"; }
+create 2>/dev/null || { sleep 2; create; }
+if exists; then tmux kill-session -t "=$session"; fi
+tmux rename-session -t "=$new" "$session"
 tmux set-option -t "=$session:" pane-base-index 0
 tmux set-option -t "=$session:" remain-on-exit on
 tmux set-option -t "=$session:" mouse on
