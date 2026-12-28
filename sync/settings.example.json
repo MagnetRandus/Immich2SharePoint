@@ -1,0 +1,19 @@
+{
+  "immich": {
+    "sshTarget": "immich-host",
+    "serverContainer": "immich_server",
+    "databaseContainer": "immich_postgres"
+  },
+  "sharepoint": {
+    "siteUrl": "ADDRESS-OF-YOUR-SHAREPOINT-SITE",
+    "clientId": "ID-OF-YOUR-ENTRA-APP",
+    "metadataList": "Photo Metadata List"
+  },
+  "owners": [
+    {
+      "name": "Example Person",
+      "library": "Example Library"
+    }
+  ],
+  "workDirectory": "~/.local/share/immich2sp"
+}
